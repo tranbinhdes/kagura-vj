@@ -1,0 +1,33 @@
+# Dependencies & Build Artifacts
+node_modules/
+dist/
+target/
+src-tauri/target/
+*.exe
+*.pdb
+
+# Temporary Test Bundles & Orchestrator Scratch
+tests/.*.bundle.js
+tests/.*.mjs
+.agents/teamwork/
+orchestrator/
+
+# Local Runtime, Internal Agent Notes & QA Screenshots
+kagura-settings.json
+kagura-smoke-settings.json
+graphify-out/
+.archify/
+.claude/
+.wayfinder/
+.github/
+CLAUDE.md
+AGENTS.md
+GLOSSARY.md
+docs/drafts/
+docs/prototypes/
+docs/research/
+docs/KAGURA-VJ-SPEC.md
+tests/shots/
+tests/*.png
+
+release-installers/
