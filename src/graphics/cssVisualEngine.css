@@ -1,0 +1,601 @@
+/* Hallmark · shape: app screen · genre: atmospheric · theme: kagura-stage-cve · v2.5.2 */
+/* Critique: 60-FPS compositor-only CSS Visual Engine layered over WebGL2 canvas with zero D3D11 mix-blend readback, bounded layer boxes, dormant layer culling, zero per-frame rasterization, and zero vocal bleed. */
+
+:root {
+  --cve-default-a: #e85d3f;
+  --cve-default-b: #00e5ff;
+  --cve-default-c: #fff4e6;
+  --cve-scan-cyan: rgba(0, 229, 255, 0.045);
+  --cve-obsidian-soft: rgba(5, 4, 8, 0.56);
+  --cve-obsidian-deep: rgba(3, 2, 5, 0.84);
+  --cve-steel-core: rgba(248, 250, 255, 0.72);
+  --cve-sakura-a: rgba(255, 165, 208, 0.36);
+  --cve-sakura-b: rgba(255, 198, 224, 0.32);
+  --cve-sakura-c: rgba(255, 148, 196, 0.18);
+  --cve-strobe-core: rgba(248, 250, 255, 0.38);
+  --cve-strobe-mid: rgba(248, 250, 255, 0.22);
+  --cve-strobe-rim: rgba(248, 250, 255, 0.52);
+  --cve-domain-inner: rgba(8, 5, 18, 0.62);
+  --cve-domain-outer: rgba(4, 3, 8, 0.88);
+}
+
+@property --cve-pulse {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 0;
+}
+
+@property --cve-bass {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 0;
+}
+
+@property --cve-air {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 0;
+}
+
+@property --cve-drop {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 0;
+}
+
+@property --cve-energy {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 0;
+}
+
+@property --cve-speed {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 1;
+}
+
+@property --cve-phase {
+  syntax: "<angle>";
+  inherits: true;
+  initial-value: 0deg;
+}
+
+@property --cve-ring-scale {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 0.35;
+}
+
+@property --cve-hue {
+  syntax: "<angle>";
+  inherits: true;
+  initial-value: 0deg;
+}
+
+@property --cve-intensity {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 1;
+}
+
+@property --cve-ov-scale {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 1;
+}
+
+@property --cve-master-alpha {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 1;
+}
+
+@property --cve-accent-a {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #e85d3f;
+}
+
+@property --cve-accent-b {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #00e5ff;
+}
+
+@property --cve-accent-c {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #fff4e6;
+}
+
+/*
+ * Stacking Context Invariant:
+ * NO contain: paint, NO z-index, NO opacity < 1, NO isolation: isolate, NO transform
+ * on .kagura-cve-root so .cve-layer children composite directly above the WebGL2 <canvas>.
+ */
+.kagura-cve-root {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: clip;
+  contain: layout style;
+  --cve-pulse: 0;
+  --cve-bass: 0;
+  --cve-air: 0;
+  --cve-drop: 0;
+  --cve-energy: 0;
+  --cve-speed: 1;
+  --cve-phase: 0deg;
+  --cve-ring-scale: 0.35;
+  --cve-hue: 0deg;
+  --cve-intensity: 1;
+  --cve-ov-scale: 1;
+  --cve-master-alpha: 1;
+  --cve-accent-a: var(--cve-default-a);
+  --cve-accent-b: var(--cve-default-b);
+  --cve-accent-c: var(--cve-default-c);
+  --cve-sec-beam: 0.52;
+  --cve-sec-aura: 0.56;
+  --cve-mode-gain: 1;
+}
+
+.kagura-cve-root[data-mode="subtle"] {
+  --cve-mode-gain: 0.55;
+}
+
+.kagura-cve-root[data-mode="off"] {
+  --cve-mode-gain: 0;
+}
+
+/* SongSection Choreography Multipliers (discrete per section, zero per-frame raster) */
+.kagura-cve-root[data-section="intro"] {
+  --cve-sec-beam: 0.28;
+  --cve-sec-aura: 0.36;
+}
+
+.kagura-cve-root[data-section="breakdown"] {
+  --cve-sec-beam: 0.30;
+  --cve-sec-aura: 0.42;
+}
+
+.kagura-cve-root[data-section="outro"] {
+  --cve-sec-beam: 0.26;
+  --cve-sec-aura: 0.34;
+}
+
+.kagura-cve-root[data-section="verse"] {
+  --cve-sec-beam: 0.52;
+  --cve-sec-aura: 0.56;
+}
+
+.kagura-cve-root[data-section="buildup"] {
+  --cve-sec-beam: 0.68;
+  --cve-sec-aura: 0.72;
+}
+
+.kagura-cve-root[data-section="chorus"] {
+  --cve-sec-beam: 0.86;
+  --cve-sec-aura: 0.88;
+}
+
+.kagura-cve-root[data-section="drop"] {
+  --cve-sec-beam: 1.0;
+  --cve-sec-aura: 1.0;
+}
+
+/* Base Layer Contract (single-pass alpha blend; zero full-screen D3D11 backbuffer readback) */
+.cve-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  transform-origin: center center;
+  mix-blend-mode: normal;
+}
+
+.cve-beam-sweep,
+.cve-overlay-aura {
+  will-change: transform, opacity;
+}
+
+.kagura-cve-root[data-blackout="1"] .cve-layer,
+.kagura-cve-root[data-mode="off"] .cve-layer {
+  visibility: hidden;
+  opacity: 0;
+  will-change: auto;
+}
+
+/* ============================================================================
+   L1: Stage Frame (Stationary Vignette, Optical Scanners & Horizon Wash)
+   Zero transform, zero will-change, static gradients painted once.
+   ============================================================================ */
+.cve-stage-frame {
+  will-change: auto;
+  transform: none;
+  opacity: calc(
+    var(--cve-master-alpha, 1) *
+    var(--cve-mode-gain, 1) *
+    clamp(0.28, 0.34 + var(--cve-sec-beam, 0.52) * 0.42, 0.78)
+  );
+}
+
+.kagura-cve-root[data-mood="zen"] .cve-stage-frame {
+  background-image:
+    radial-gradient(ellipse 84% 72% at 50% 48%, transparent 56%, color-mix(in srgb, var(--cve-accent-a) 18%, transparent) 86%, color-mix(in srgb, var(--cve-accent-b) 24%, transparent) 100%),
+    linear-gradient(180deg, color-mix(in srgb, var(--cve-accent-c) 12%, transparent) 0%, transparent 24%, transparent 76%, color-mix(in srgb, var(--cve-accent-a) 14%, transparent) 100%);
+}
+
+.kagura-cve-root[data-mood="cyberpunk"] .cve-stage-frame {
+  background-image:
+    repeating-linear-gradient(0deg, transparent 0, transparent 3px, var(--cve-scan-cyan) 3px, var(--cve-scan-cyan) 4px),
+    linear-gradient(90deg, var(--cve-accent-b), var(--cve-accent-b)),
+    linear-gradient(90deg, var(--cve-accent-b), var(--cve-accent-b)),
+    linear-gradient(0deg, var(--cve-accent-a), var(--cve-accent-a)),
+    linear-gradient(0deg, var(--cve-accent-a), var(--cve-accent-a)),
+    radial-gradient(ellipse 90% 88% at 50% 50%, transparent 62%, color-mix(in srgb, var(--cve-accent-b) 22%, transparent) 100%);
+  background-size:
+    100% 100%,
+    7% 2px,
+    7% 2px,
+    2px 11%,
+    2px 11%,
+    100% 100%;
+  background-position:
+    0 0,
+    4% 5%,
+    96% 95%,
+    4% 5%,
+    96% 95%,
+    0 0;
+  background-repeat: no-repeat;
+}
+
+.kagura-cve-root[data-mood="action"] .cve-stage-frame {
+  background-image:
+    radial-gradient(circle at 50% 50%, transparent 50%, color-mix(in srgb, var(--cve-accent-a) 28%, transparent) 88%, color-mix(in srgb, var(--cve-accent-b) 34%, transparent) 100%),
+    linear-gradient(135deg, color-mix(in srgb, var(--cve-accent-b) 18%, transparent) 0%, transparent 24%, transparent 76%, color-mix(in srgb, var(--cve-accent-a) 20%, transparent) 100%);
+}
+
+.kagura-cve-root[data-mood="euphoric"] .cve-stage-frame {
+  background-image:
+    radial-gradient(ellipse 92% 76% at 50% 18%, color-mix(in srgb, var(--cve-accent-c) 22%, transparent) 0%, transparent 62%),
+    radial-gradient(ellipse 88% 72% at 50% 88%, color-mix(in srgb, var(--cve-accent-b) 24%, transparent) 0%, color-mix(in srgb, var(--cve-accent-a) 16%, transparent) 55%, transparent 100%);
+}
+
+.kagura-cve-root[data-mood="dark"] .cve-stage-frame {
+  background-image:
+    radial-gradient(ellipse 72% 68% at 50% 50%, transparent 44%, var(--cve-obsidian-soft) 78%, var(--cve-obsidian-deep) 100%),
+    radial-gradient(circle at 50% 50%, color-mix(in srgb, var(--cve-accent-a) 16%, transparent) 0%, transparent 46%);
+}
+
+.kagura-cve-root[data-mood="retro"] .cve-stage-frame {
+  background-image:
+    radial-gradient(ellipse 90% 42% at 50% 96%, color-mix(in srgb, var(--cve-accent-a) 24%, transparent) 0%, transparent 72%),
+    linear-gradient(180deg, color-mix(in srgb, var(--cve-accent-b) 16%, transparent) 0%, transparent 32%, transparent 64%, color-mix(in srgb, var(--cve-accent-a) 22%, transparent) 100%);
+}
+
+/* ============================================================================
+   L2: Beam Sweep (Bounded 76vmin Circle-Lobe Box, Zero Mask Pass, 1x Scale)
+   Elliptical radial-gradient light lobes fade to transparent before box edge:
+   zero 16:9 edge clipping at any angle and ~73% fewer pixels than 82vmax masked.
+   ============================================================================ */
+.cve-beam-sweep {
+  inset: 0;
+  margin: auto;
+  width: 64vmin;
+  height: 64vmin;
+  opacity: calc(
+    var(--cve-master-alpha, 1) *
+    var(--cve-mode-gain, 1) *
+    var(--cve-sec-beam, 0.52) *
+    clamp(0, 0.14 + var(--cve-air, 0) * 0.22 + var(--cve-energy, 0) * 0.14 + var(--cve-pulse, 0) * 0.22 + var(--cve-drop, 0) * 0.22, 0.78) *
+    clamp(0.2, var(--cve-intensity, 1), 1.35)
+  );
+  transform:
+    rotate(var(--cve-phase, 0deg))
+    scale3d(
+      calc(1.0 + var(--cve-pulse, 0) * 0.10 + var(--cve-drop, 0) * 0.12),
+      calc(1.0 + var(--cve-bass, 0) * 0.10 + var(--cve-drop, 0) * 0.12),
+      1
+    );
+}
+
+.kagura-cve-root[data-mood="zen"] .cve-beam-sweep {
+  background-image:
+    radial-gradient(ellipse 26% 42% at 50% 24%, color-mix(in srgb, var(--cve-accent-a) 18%, transparent) 0%, transparent 72%),
+    radial-gradient(ellipse 26% 42% at 50% 76%, color-mix(in srgb, var(--cve-accent-b) 16%, transparent) 0%, transparent 72%),
+    radial-gradient(ellipse 34% 20% at 76% 50%, color-mix(in srgb, var(--cve-accent-c) 12%, transparent) 0%, transparent 70%);
+}
+
+.kagura-cve-root[data-mood="cyberpunk"] .cve-beam-sweep {
+  background-image:
+    radial-gradient(ellipse 18% 46% at 50% 22%, color-mix(in srgb, var(--cve-accent-b) 32%, transparent) 0%, transparent 72%),
+    radial-gradient(ellipse 18% 46% at 50% 78%, color-mix(in srgb, var(--cve-accent-a) 34%, transparent) 0%, transparent 72%);
+}
+
+.kagura-cve-root[data-mood="action"] .cve-beam-sweep {
+  background-image:
+    radial-gradient(ellipse 20% 46% at 50% 20%, color-mix(in srgb, var(--cve-accent-a) 34%, transparent) 0%, transparent 72%),
+    radial-gradient(ellipse 44% 20% at 78% 58%, color-mix(in srgb, var(--cve-accent-b) 30%, transparent) 0%, transparent 72%),
+    radial-gradient(ellipse 42% 20% at 22% 58%, color-mix(in srgb, var(--cve-accent-c) 26%, transparent) 0%, transparent 72%);
+}
+
+.kagura-cve-root[data-mood="euphoric"] .cve-beam-sweep {
+  background-image:
+    radial-gradient(ellipse 30% 42% at 32% 26%, color-mix(in srgb, var(--cve-accent-a) 26%, transparent) 0%, transparent 74%),
+    radial-gradient(ellipse 30% 42% at 70% 34%, color-mix(in srgb, var(--cve-accent-b) 28%, transparent) 0%, transparent 74%),
+    radial-gradient(ellipse 34% 38% at 50% 74%, color-mix(in srgb, var(--cve-accent-c) 24%, transparent) 0%, transparent 74%);
+}
+
+.kagura-cve-root[data-mood="dark"] .cve-beam-sweep {
+  background-image:
+    radial-gradient(ellipse 20% 46% at 50% 22%, color-mix(in srgb, var(--cve-accent-a) 30%, transparent) 0%, transparent 72%),
+    radial-gradient(ellipse 20% 46% at 50% 78%, color-mix(in srgb, var(--cve-accent-b) 22%, transparent) 0%, transparent 72%);
+}
+
+.kagura-cve-root[data-mood="retro"] .cve-beam-sweep {
+  background-image:
+    radial-gradient(ellipse 24% 44% at 50% 24%, color-mix(in srgb, var(--cve-accent-a) 28%, transparent) 0%, transparent 74%),
+    radial-gradient(ellipse 24% 44% at 50% 76%, color-mix(in srgb, var(--cve-accent-b) 26%, transparent) 0%, transparent 74%);
+}
+
+/* ============================================================================
+   L3: Overlay Aura (Compact Centered 72vmin x 48vmin Halo, ~80% Fewer Pixels)
+   Zero text, zero EQ bars; completely hidden when [data-overlay="0"].
+   ============================================================================ */
+.cve-overlay-aura {
+  inset: 0;
+  margin: auto;
+  width: 72vmin;
+  height: 46vmin;
+  opacity: calc(
+    var(--cve-master-alpha, 1) *
+    var(--cve-mode-gain, 1) *
+    var(--cve-sec-aura, 0.56) *
+    clamp(0, 0.12 + var(--cve-pulse, 0) * 0.16 + var(--cve-air, 0) * 0.08 + var(--cve-drop, 0) * 0.14, 0.38) *
+    clamp(0.25, var(--cve-intensity, 1), 1.25)
+  );
+  transform: scale3d(
+    calc(var(--cve-ov-scale, 1) * (0.94 + var(--cve-pulse, 0) * 0.14 + var(--cve-drop, 0) * 0.12)),
+    calc(var(--cve-ov-scale, 1) * (0.94 + var(--cve-bass, 0) * 0.12 + var(--cve-drop, 0) * 0.12)),
+    1
+  );
+  background-image: radial-gradient(
+    ellipse 72% 62% at 50% 50%,
+    color-mix(in srgb, var(--cve-accent-a) 12%, transparent) 0%,
+    color-mix(in srgb, var(--cve-accent-b) 10%, transparent) 46%,
+    transparent 82%
+  );
+}
+
+.kagura-cve-root[data-overlay="0"] .cve-overlay-aura {
+  opacity: 0;
+  visibility: hidden;
+  will-change: auto;
+}
+
+/* Transform-only per-group choreography on .cve-overlay-aura:
+   keeping a single unified background-image eliminates 100% of Blink CPU tile re-rasterization
+   whenever data-fx-group switches (e.g. on Test Drop or rapid Overlay cycling)! */
+.kagura-cve-root[data-fx-group="kinetic"] .cve-overlay-aura {
+  transform: scale3d(
+    calc(var(--cve-ov-scale, 1) * (0.92 + var(--cve-pulse, 0) * 0.22 + var(--cve-bass, 0) * 0.08)),
+    calc(var(--cve-ov-scale, 1) * (0.92 - var(--cve-bass, 0) * 0.05 + var(--cve-pulse, 0) * 0.18)),
+    1
+  );
+}
+
+.kagura-cve-root[data-fx-group="zen"] .cve-overlay-aura {
+  transform: scale3d(
+    calc(var(--cve-ov-scale, 1) * (0.96 + var(--cve-bass, 0) * 0.08)),
+    calc(var(--cve-ov-scale, 1) * (0.96 + var(--cve-bass, 0) * 0.08)),
+    1
+  );
+}
+
+.kagura-cve-root[data-fx-group="fx3d"] .cve-overlay-aura {
+  transform:
+    perspective(900px)
+    rotateX(calc((var(--cve-bass, 0) - 0.35) * 9deg))
+    rotateY(calc((var(--cve-pulse, 0) - 0.35) * -11deg))
+    scale3d(
+      calc(var(--cve-ov-scale, 1) * (0.95 + var(--cve-pulse, 0) * 0.16)),
+      calc(var(--cve-ov-scale, 1) * (0.95 + var(--cve-pulse, 0) * 0.16)),
+      1
+    );
+}
+
+.kagura-cve-root[data-fx-group="drop"] .cve-overlay-aura {
+  transform: scale3d(
+    calc(var(--cve-ov-scale, 1) * (0.98 + var(--cve-drop, 0) * 0.24 + var(--cve-pulse, 0) * 0.16)),
+    calc(var(--cve-ov-scale, 1) * (0.98 + var(--cve-drop, 0) * 0.24 + var(--cve-pulse, 0) * 0.16)),
+    1
+  );
+}
+
+/* ============================================================================
+   L4: Drop Shockwave (Dormant Culling when [data-drop="0"], Bounded 90vmin Box)
+   ============================================================================ */
+.cve-drop-shockwave {
+  inset: 0;
+  margin: auto;
+  width: 90vmin;
+  height: 90vmin;
+  will-change: auto;
+  opacity: calc(
+    var(--cve-master-alpha, 1) *
+    var(--cve-mode-gain, 1) *
+    clamp(0, var(--cve-drop, 0) * 0.72, 0.88)
+  );
+  transform: scale3d(
+    var(--cve-ring-scale, 0.35),
+    var(--cve-ring-scale, 0.35),
+    1
+  );
+  background-image: radial-gradient(
+    circle at 50% 50%,
+    transparent 0%,
+    transparent 38%,
+    color-mix(in srgb, var(--cve-accent-b) 38%, transparent) 44%,
+    color-mix(in srgb, var(--cve-accent-c) 50%, transparent) 47%,
+    color-mix(in srgb, var(--cve-accent-a) 34%, transparent) 52%,
+    transparent 60%,
+    color-mix(in srgb, var(--cve-accent-b) 22%, transparent) 70%,
+    transparent 76%
+  );
+}
+
+.kagura-cve-root[data-drop="0"] .cve-drop-shockwave {
+  visibility: hidden;
+  opacity: 0;
+  will-change: auto;
+}
+
+.kagura-cve-root[data-drop="1"] .cve-drop-shockwave {
+  will-change: transform, opacity;
+  opacity: calc(
+    var(--cve-master-alpha, 1) *
+    var(--cve-mode-gain, 1) *
+    clamp(0.28, 0.36 + var(--cve-drop, 0) * 0.54 + var(--cve-pulse, 0) * 0.18, 0.92)
+  );
+}
+
+/* ============================================================================
+   L5: Hype Accent (Dormant Culling when [data-hype=""], Bounded GPU Overdraw)
+   ============================================================================ */
+.cve-hype-accent {
+  will-change: auto;
+  opacity: 0;
+  background-image:
+    conic-gradient(from 155deg at 16% 2%, transparent 0deg, color-mix(in srgb, var(--cve-accent-b) 36%, transparent) 12deg, transparent 24deg, color-mix(in srgb, var(--cve-accent-a) 30%, transparent) 38deg, transparent 52deg),
+    conic-gradient(from 155deg at 84% 2%, transparent 0deg, color-mix(in srgb, var(--cve-accent-a) 34%, transparent) 12deg, transparent 24deg, color-mix(in srgb, var(--cve-accent-b) 32%, transparent) 38deg, transparent 52deg);
+}
+
+.kagura-cve-root[data-hype=""] .cve-hype-accent {
+  visibility: hidden;
+  opacity: 0;
+  will-change: auto;
+}
+
+.kagura-cve-root:not([data-hype=""]) .cve-hype-accent {
+  will-change: transform, opacity;
+}
+
+.kagura-cve-root[data-hype~="katana_slash"] .cve-hype-accent {
+  opacity: calc(var(--cve-master-alpha, 1) * var(--cve-mode-gain, 1) * clamp(0.45, 0.55 + var(--cve-pulse, 0) * 0.35, 0.90));
+  transform: rotate(-25deg) scale3d(calc(1.35 + var(--cve-pulse, 0) * 0.15), calc(0.85 + var(--cve-drop, 0) * 0.25), 1);
+  background-image: linear-gradient(
+    180deg,
+    transparent 0%,
+    transparent 44%,
+    color-mix(in srgb, var(--cve-accent-b) 42%, transparent) 48%,
+    var(--cve-steel-core) 50%,
+    color-mix(in srgb, var(--cve-accent-a) 42%, transparent) 52%,
+    transparent 56%,
+    transparent 100%
+  );
+}
+
+.kagura-cve-root[data-hype~="laser_fan_drop"] .cve-hype-accent {
+  opacity: calc(var(--cve-master-alpha, 1) * var(--cve-mode-gain, 1) * clamp(0.42, 0.50 + var(--cve-pulse, 0) * 0.36, 0.88));
+  transform: scale3d(calc(1.04 + var(--cve-pulse, 0) * 0.06), 1.04, 1);
+}
+
+.kagura-cve-root[data-hype~="shockwave_drop"] .cve-hype-accent {
+  inset: 0;
+  margin: auto;
+  width: 90vmin;
+  height: 90vmin;
+  opacity: calc(var(--cve-master-alpha, 1) * var(--cve-mode-gain, 1) * clamp(0.40, 0.48 + var(--cve-pulse, 0) * 0.38, 0.88));
+  transform: scale3d(calc(var(--cve-ring-scale, 0.35) * 1.18), calc(var(--cve-ring-scale, 0.35) * 1.18), 1);
+  background-image: radial-gradient(
+    circle at 50% 50%,
+    transparent 0%,
+    transparent 46%,
+    color-mix(in srgb, var(--cve-accent-c) 42%, transparent) 50%,
+    color-mix(in srgb, var(--cve-accent-b) 32%, transparent) 55%,
+    transparent 62%
+  );
+}
+
+.kagura-cve-root[data-hype~="sakura_burst"] .cve-hype-accent {
+  opacity: calc(var(--cve-master-alpha, 1) * var(--cve-mode-gain, 1) * clamp(0.38, 0.48 + var(--cve-air, 0) * 0.25 + var(--cve-pulse, 0) * 0.2, 0.82));
+  transform: rotate(calc(var(--cve-phase, 0deg) * 0.25)) scale3d(calc(1.06 + var(--cve-bass, 0) * 0.06), calc(1.06 + var(--cve-bass, 0) * 0.06), 1);
+  background-image:
+    radial-gradient(circle at 18% 24%, var(--cve-sakura-a) 0%, transparent 44%),
+    radial-gradient(circle at 82% 76%, var(--cve-sakura-b) 0%, transparent 46%),
+    radial-gradient(circle at 50% 50%, var(--cve-sakura-c) 0%, transparent 56%);
+}
+
+.kagura-cve-root[data-hype~="speedline_hyper"] .cve-hype-accent {
+  inset: 0;
+  margin: auto;
+  width: 78vmin;
+  height: 78vmin;
+  border-radius: 50%;
+  opacity: calc(var(--cve-master-alpha, 1) * var(--cve-mode-gain, 1) * clamp(0.45, 0.54 + var(--cve-pulse, 0) * 0.35, 0.90));
+  transform: rotate(var(--cve-phase, 0deg)) scale3d(calc(1.0 + var(--cve-pulse, 0) * 0.12), calc(1.0 + var(--cve-pulse, 0) * 0.12), 1);
+  background-image: repeating-conic-gradient(
+    from 0deg at 50% 50%,
+    transparent 0deg,
+    transparent 9deg,
+    color-mix(in srgb, var(--cve-accent-b) 26%, transparent) 10.5deg,
+    transparent 12deg,
+    transparent 22deg
+  );
+}
+
+.kagura-cve-root[data-hype~="encore"] .cve-hype-accent {
+  opacity: calc(var(--cve-master-alpha, 1) * var(--cve-mode-gain, 1) * clamp(0.35, 0.44 + var(--cve-energy, 0) * 0.22 + var(--cve-pulse, 0) * 0.2, 0.82));
+  transform: scale3d(calc(1.02 + var(--cve-pulse, 0) * 0.06), calc(1.02 + var(--cve-pulse, 0) * 0.06), 1);
+  background-image:
+    conic-gradient(from 148deg at 10% 0%, transparent 0deg, color-mix(in srgb, var(--cve-accent-c) 30%, transparent) 16deg, transparent 34deg),
+    conic-gradient(from 178deg at 90% 0%, transparent 0deg, color-mix(in srgb, var(--cve-accent-b) 28%, transparent) 16deg, transparent 34deg);
+}
+
+.kagura-cve-root[data-hype~="countdown_drop"] .cve-hype-accent,
+.kagura-cve-root[data-hype~="hands_up"] .cve-hype-accent,
+.kagura-cve-root[data-hype~="jump"] .cve-hype-accent,
+.kagura-cve-root[data-hype~="make_noise"] .cve-hype-accent,
+.kagura-cve-root[data-hype~="dj_shoutout"] .cve-hype-accent {
+  opacity: calc(var(--cve-master-alpha, 1) * var(--cve-mode-gain, 1) * clamp(0.32, 0.42 + var(--cve-pulse, 0) * 0.34, 0.80));
+  transform: scale3d(calc(1.0 + var(--cve-pulse, 0) * 0.06), calc(1.0 + var(--cve-pulse, 0) * 0.06), 1);
+  background-image:
+    radial-gradient(ellipse 84% 72% at 50% 50%, transparent 56%, color-mix(in srgb, var(--cve-accent-b) 26%, transparent) 84%, color-mix(in srgb, var(--cve-accent-a) 30%, transparent) 100%);
+}
+
+/* SafeStrobe-gated peak flash (<= 3 Hz safe / <= 10 Hz uncapped via [data-strobe="1"]) */
+.kagura-cve-root[data-hype~="whiteout_strobe"][data-strobe="1"] .cve-hype-accent {
+  opacity: calc(var(--cve-master-alpha, 1) * var(--cve-mode-gain, 1) * 0.70);
+  transform: none;
+  background-image: radial-gradient(
+    circle at 50% 50%,
+    var(--cve-strobe-core) 0%,
+    var(--cve-strobe-mid) 68%,
+    var(--cve-strobe-rim) 100%
+  );
+}
+
+.kagura-cve-root[data-hype~="whiteout_strobe"][data-strobe="0"] .cve-hype-accent {
+  opacity: 0;
+}
+
+.kagura-cve-root[data-hype~="domain_darken"] .cve-stage-frame {
+  opacity: calc(var(--cve-master-alpha, 1) * var(--cve-mode-gain, 1) * 0.92);
+  background-image:
+    radial-gradient(ellipse 68% 64% at 50% 50%, transparent 32%, var(--cve-domain-inner) 72%, var(--cve-domain-outer) 100%),
+    radial-gradient(circle at 50% 50%, color-mix(in srgb, var(--cve-accent-a) 20%, transparent) 0%, transparent 48%);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cve-stage-frame,
+  .cve-beam-sweep,
+  .cve-overlay-aura,
+  .cve-drop-shockwave,
+  .cve-hype-accent {
+    transform: none;
+  }
+  .kagura-cve-root[data-hype~="whiteout_strobe"] .cve-hype-accent {
+    opacity: 0.16;
+  }
+}

@@ -1,0 +1,23 @@
+# Dependencies & Build Artifacts
+node_modules/
+dist/
+target/
+src-tauri/target/
+*.exe
+*.pdb
+
+# Temporary Test Bundles & Orchestrator Scratch
+tests/.*.bundle.js
+tests/.*.mjs
+.agents/teamwork/
+orchestrator/
+
+# Local Runtime & Graph Outputs
+kagura-settings.json
+kagura-smoke-settings.json
+graphify-out/
+.archify/
+.claude/
+CLAUDE.md
+
+release-installers/
