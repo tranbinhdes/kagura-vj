@@ -103,7 +103,7 @@ pub struct AdaptiveQualitySettings {
 impl Default for AdaptiveQualitySettings {
     fn default() -> Self {
         Self {
-            mode: "suggest".to_owned(),
+            mode: "auto".to_owned(),
             igpu_mode: false,
             render_scale: 1.0,
             target_fps: 60,

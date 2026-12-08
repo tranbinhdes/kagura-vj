@@ -1756,7 +1756,7 @@ dependencies = [
 
 [[package]]
 name = "kagura-vj-native"
-version = "3.1.0"
+version = "3.1.1"
 dependencies = [
  "bytemuck",
  "cpal",

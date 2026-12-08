@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# KAGURA VJ v3.1.0 — Linux Native Rust + wgpu (Vulkan) Installer (Ubuntu/Debian/Fedora/Arch)
+# KAGURA VJ v3.1.1 — Linux Native Rust + wgpu (Vulkan) Installer (Ubuntu/Debian/Fedora/Arch)
 # Zero WebView, Zero WebKitGTK, Zero Node.js — 100% Pure Rust GPU Engine
 # Created by Trần Bình (© 2026 Trần Bình)
 # Usage:
@@ -23,7 +23,7 @@ for arg in "$@"; do
 done
 
 echo "================================================================"
-echo "  KAGURA VJ v3.1.0 — Linux Native Vulkan Installer (x86_64 / ARM64)"
+echo "  KAGURA VJ v3.1.1 — Linux Native Vulkan Installer (x86_64 / ARM64)"
 echo "  100% Pure Rust + wgpu · Zero WebKitGTK · Created by Trần Bình"
 if [[ "$WITH_LOCAL_AI" -eq 1 ]]; then
   echo "  Edition: FULL LOCAL AI (Ollama + Embedded Neural AI)"
@@ -55,7 +55,7 @@ elif [[ -f "${REPO_ROOT}/native-rust/Cargo.toml" ]]; then
     echo "[ERROR] Rust toolchain (cargo) not found. Install via: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"
     exit 1
   fi
-  echo "      Building Pure Rust KAGURA VJ v3.1.0 release binary..."
+  echo "      Building Pure Rust KAGURA VJ v3.1.1 release binary..."
   (cd "${REPO_ROOT}/native-rust" && cargo build --release)
   cp -f "${REPO_ROOT}/native-rust/target/release/kagura-vj-native" "${INSTALL_DIR}/kagura-vj-native"
   chmod +x "${INSTALL_DIR}/kagura-vj-native"
@@ -64,7 +64,7 @@ else
   exit 1
 fi
 
-# 2. Install icon & clean v3.1.0 default settings
+# 2. Install icon & clean v3.1.1 default settings
 if [[ -f "${REPO_ROOT}/native-rust/assets/kagura-icon.png" ]]; then
   cp -f "${REPO_ROOT}/native-rust/assets/kagura-icon.png" "${INSTALL_DIR}/icon.png"
 elif [[ -f "${SCRIPT_DIR}/app/icon.png" ]]; then
@@ -121,5 +121,5 @@ else
   echo "[3/4] Embedded Neural AI (0 MB VRAM) is ready 100% offline!"
 fi
 
-echo "[4/4] KAGURA VJ v3.1.0 installed successfully! Run 'kagura-vj' or launch from Applications."
+echo "[4/4] KAGURA VJ v3.1.1 installed successfully! Run 'kagura-vj' or launch from Applications."
 echo "      Tip: For system audio loopback on Linux, select your PipeWire/PulseAudio monitor source in Tab 5."

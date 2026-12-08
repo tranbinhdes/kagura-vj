@@ -561,7 +561,12 @@ fn video_decoder_worker(
     frame_seq: Arc<AtomicU64>,
 ) {
     let mut child: Option<Child> = None;
-    let mut frame_buf = vec![0u8; VIDEO_FRAME_BYTES];
+    // Zero-allocation Ping-Pong buffer pool (2 reusable 2.07 MB RGBA frames -> 0 MB/s steady-state heap churn!)
+    let mut spare_bufs: [Option<Vec<u8>>; 2] = [
+        Some(vec![0u8; VIDEO_FRAME_BYTES]),
+        Some(vec![0u8; VIDEO_FRAME_BYTES]),
+    ];
+    let mut slot_idx = 0usize;
     let frame_period = Duration::from_nanos(1_000_000_000 / u64::from(VIDEO_TARGET_FPS));
     let mut next_frame_due = Instant::now();
 
@@ -607,6 +612,13 @@ fn video_decoder_worker(
             continue;
         };
 
+        let mut frame_buf = spare_bufs[slot_idx]
+            .take()
+            .unwrap_or_else(|| vec![0u8; VIDEO_FRAME_BYTES]);
+        if frame_buf.len() != VIDEO_FRAME_BYTES {
+            frame_buf.resize(VIDEO_FRAME_BYTES, 0);
+        }
+
         // Read one exact 960×540 RGBA frame
         let mut read_total = 0usize;
         let mut ok = true;
@@ -625,6 +637,7 @@ fn video_decoder_worker(
         }
 
         if !ok {
+            spare_bufs[slot_idx] = Some(frame_buf);
             kill_child(&mut child);
             eof_flag.store(true, Ordering::Relaxed);
             continue;
@@ -635,9 +648,16 @@ fn video_decoder_worker(
             seq,
             width: VIDEO_FRAME_W,
             height: VIDEO_FRAME_H,
-            rgba: frame_buf.clone(),
+            rgba: frame_buf,
         });
-        *latest_frame.lock() = Some(pkt);
+        let prev = latest_frame.lock().replace(pkt);
+        // Reclaim previous frame's backing Vec<u8> if GPU is done with it (zero heap allocation!)
+        if let Some(old_arc) = prev {
+            if let Ok(old_pkt) = Arc::try_unwrap(old_arc) {
+                spare_bufs[slot_idx] = Some(old_pkt.rgba);
+            }
+        }
+        slot_idx ^= 1;
 
         // Pace playback cleanly to 30 FPS (interruptible by incoming Stop/Play commands)
         next_frame_due += frame_period;
