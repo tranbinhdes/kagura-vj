@@ -1,0 +1,4888 @@
+//! KAGURA VJ v3.0 — 100% Pure Rust GPU Visual Performance Engine (Zero WebView2, Zero Browser Overhead)
+//!
+//! - Exact 1:1 Apple Pro-App Studio Graphite 5-Tab Zero-Scroll UX/UI (`1440×900` locked)
+//! - 268 Unique Native `wgpu` Shaders (238 Original + 30 World-Tour DJ Master Shaders — zero duplicate GLSL clones)
+//! - Dual-FBO `Rgba16Float` HDR Compositor: 103 GPU Transitions, 109 GPU Post-FX Modes, 54 Drop Impact FX
+//! - 106 Pure Brand Text & Logo FX (Zero dark pill boxes, zero padded clones, SVG/PNG + Sample Torii Logo)
+//! - 20 Live DJ Crowd Hype Pads (`4×5` Keyboard Matrix: `Q–T · Y–P · A–G · H–;`)
+//! - 4 Audio Engines: WASAPI System Loopback, Mic/Line-in, 128 BPM Demo Synth, Native `symphonia` Mixset Player
+//! - 3 AI Co-Pilot Backends: Embedded Neural MLP (`0 ms`), Acoustic 10Hz, Async Local Ollama LLM
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod ai_director;
+mod app_icon;
+mod audio_dsp;
+mod dj_liveset_pack;
+mod embedded_ai;
+mod fx_catalogs;
+mod gpu_stage;
+mod hype_fx;
+mod mixset_player;
+mod persistence;
+mod pro_widgets;
+mod text_logo_fx;
+mod ui_labels;
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use eframe::egui;
+use eframe::egui_wgpu;
+use parking_lot::Mutex;
+
+use crate::ai_director::{AiBackendMode, AiDirectorManager, AiModelStatus, AiVjDecision};
+use crate::app_icon::{build_header_logo_image, build_native_window_icon};
+use crate::audio_dsp::{AiGenreProfile, AudioDeviceInfo, AudioEngineManager, AudioMode, DspFrame, MoodId, SongSection};
+use crate::fx_catalogs::{
+    build_drop_impact_catalog, build_post_fx_catalog, build_transition_catalog, DropImpactPreset, PostFxPreset,
+    TransitionPreset,
+};
+use crate::gpu_stage::{
+    next_gpu_frame_id, GpuUniforms, KaguraGpuState, PostCompositeUniforms, ShaderCatalogData, ShaderEntry,
+    StageAtmosphereMode, StagePaintCallback,
+};
+use crate::hype_fx::{
+    paint_active_hype_effects, HypeRuntime, HypeTriggerKind, CROWD_HYPE_SPECS,
+};
+use crate::mixset_player::MixsetPlayer;
+use crate::persistence::{
+    starter_overlay_presets, starter_scene_presets, KaguraDiskProfile, OverlayBrandSnapshot, OverlayStylePreset,
+    ProfileStore, ScenePreset,
+};
+use crate::pro_widgets::{
+    active_value_badge, apply_studio_graphite_theme, dot_item_tile, glass_card, header_level_meter, hype_pad_tile,
+    mood_filter_pill, mood_tile, paint_app_logo_badge, palette_swatch_tile, pro_slider, pro_switch, rgb_to_c32,
+    seg_btn, seg_btn_sized, well_tray, COL_ACCENT, COL_BG, COL_CYAN, COL_DANGER_BRIGHT, COL_DANGER_SOLID, COL_INK,
+    COL_INK_MUTED, COL_INK_SEC, COL_POSITIVE, COL_POSITIVE_SOFT, COL_RAISED, COL_WELL,
+};
+use crate::text_logo_fx::{
+    build_text_fx_catalog, load_logo_color_image_from_path, load_sample_torii_logo, paint_text_logo_overlay,
+    OverlayGroup, TextFxKind, TextFxPreset, TextLogoRenderParams,
+};
+use crate::ui_labels::{
+    arc_label, atmo_mode_label, genre_label, mood_display_name, mood_id_label, overlay_group_label,
+    palette_display_name, section_label, tr, AboutTab, ControlTab, UiLang,
+};
+
+struct NonRepeatDeck {
+    rng_state: u64,
+    shader_bags: HashMap<String, Vec<usize>>,
+    recent_shaders: VecDeque<usize>,
+    recent_pipeline_keys: VecDeque<String>,
+    overlay_bags: HashMap<String, Vec<usize>>,
+    recent_text_fx: VecDeque<usize>,
+    recent_text_kinds: VecDeque<TextFxKind>,
+    transition_bags: HashMap<String, Vec<usize>>,
+    recent_transitions: VecDeque<usize>,
+    post_fx_bags: HashMap<String, Vec<usize>>,
+    recent_post_fx: VecDeque<usize>,
+    drop_bag: Vec<usize>,
+    recent_drops: VecDeque<usize>,
+    palette_bag: Vec<usize>,
+    recent_palettes: VecDeque<usize>,
+}
+
+impl NonRepeatDeck {
+    fn new_seeded(seed: u64) -> Self {
+        Self {
+            rng_state: if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed },
+            shader_bags: HashMap::new(),
+            recent_shaders: VecDeque::with_capacity(50),
+            recent_pipeline_keys: VecDeque::with_capacity(12),
+            overlay_bags: HashMap::new(),
+            recent_text_fx: VecDeque::with_capacity(50),
+            recent_text_kinds: VecDeque::with_capacity(14),
+            transition_bags: HashMap::new(),
+            recent_transitions: VecDeque::with_capacity(22),
+            post_fx_bags: HashMap::new(),
+            recent_post_fx: VecDeque::with_capacity(26),
+            drop_bag: Vec::new(),
+            recent_drops: VecDeque::with_capacity(26),
+            palette_bag: Vec::new(),
+            recent_palettes: VecDeque::with_capacity(16),
+        }
+    }
+
+    fn from_entropy() -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0xA5A5_5A5A_F00D_CAFE);
+        let pid = std::process::id() as u64;
+        Self::new_seeded(nanos ^ pid.rotate_left(29) ^ 0xD1B5_4A32_D192_ED03)
+    }
+
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.rng_state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.rng_state = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn shuffle_slice<T>(&mut self, slice: &mut [T]) {
+        for i in (1..slice.len()).rev() {
+            let j = (self.next_u64() as usize) % (i + 1);
+            slice.swap(i, j);
+        }
+    }
+
+    fn push_bounded<T: PartialEq>(q: &mut VecDeque<T>, item: T, cap: usize) {
+        if cap == 0 {
+            return;
+        }
+        q.retain(|x| x != &item);
+        if q.len() >= cap {
+            q.pop_front();
+        }
+        q.push_back(item);
+    }
+
+    fn record_shader(&mut self, idx: usize, pipeline_key: &str) {
+        Self::push_bounded(&mut self.recent_shaders, idx, 64);
+        Self::push_bounded(&mut self.recent_pipeline_keys, pipeline_key.to_owned(), 10);
+    }
+
+    fn record_text_fx(&mut self, idx: usize, kind: TextFxKind) {
+        Self::push_bounded(&mut self.recent_text_fx, idx, 64);
+        Self::push_bounded(&mut self.recent_text_kinds, kind, 12);
+    }
+
+    fn shader_matches_filter(sh: &ShaderEntry, mood_id: &str, shader_filter: u8) -> bool {
+        if shader_filter == 1 {
+            true
+        } else {
+            sh.mood == mood_id
+        }
+    }
+
+    fn is_shader_fresh(&self, idx: usize, pipeline_key: &str, shader_hist_cap: usize, key_hist_cap: usize) -> bool {
+        let sh_blocked = self
+            .recent_shaders
+            .iter()
+            .rev()
+            .take(shader_hist_cap)
+            .any(|&x| x == idx);
+        let key_blocked = self
+            .recent_pipeline_keys
+            .iter()
+            .rev()
+            .take(key_hist_cap)
+            .any(|k| k == pipeline_key);
+        !sh_blocked && !key_blocked
+    }
+
+    fn draw_shader(
+        &mut self,
+        shaders: &[Arc<ShaderEntry>],
+        mood_id: &str,
+        shader_filter: u8,
+        current_idx: usize,
+    ) -> usize {
+        let pool: Vec<usize> = shaders
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| Self::shader_matches_filter(s, mood_id, shader_filter))
+            .map(|(i, _)| i)
+            .collect();
+        if pool.is_empty() {
+            return current_idx;
+        }
+        let distinct_keys: HashSet<&str> = pool.iter().map(|&i| shaders[i].pipeline_key()).collect();
+        let key_cap = distinct_keys.len().saturating_sub(1).min(10);
+        let sh_cap = pool.len().saturating_sub(1).min(64);
+
+        let bag_key = format!("{mood_id}:{shader_filter}");
+        if self.shader_bags.get(&bag_key).map(Vec::is_empty).unwrap_or(true) {
+            let mut fresh: Vec<usize> = if pool.len() > 1 {
+                pool.iter().copied().filter(|&i| i != current_idx).collect()
+            } else {
+                pool.clone()
+            };
+            self.shuffle_slice(&mut fresh);
+            self.shader_bags.insert(bag_key.clone(), fresh);
+        }
+
+        let pos = {
+            let bag = self.shader_bags.get(&bag_key).expect("bag initialized");
+            bag.iter()
+                .rposition(|&idx| {
+                    idx != current_idx && self.is_shader_fresh(idx, shaders[idx].pipeline_key(), sh_cap, key_cap)
+                })
+                .or_else(|| {
+                    bag.iter().rposition(|&idx| {
+                        idx != current_idx && self.is_shader_fresh(idx, shaders[idx].pipeline_key(), sh_cap.min(12), 1)
+                    })
+                })
+                .or_else(|| bag.iter().rposition(|&idx| idx != current_idx))
+        };
+        let pick = {
+            let bag = self.shader_bags.get_mut(&bag_key).expect("bag initialized");
+            if let Some(p) = pos {
+                bag.remove(p)
+            } else {
+                bag.pop().unwrap_or(current_idx)
+            }
+        };
+
+        self.record_shader(pick, shaders[pick].pipeline_key());
+        pick
+    }
+
+    fn is_text_fx_fresh(&self, idx: usize, kind: TextFxKind, fx_cap: usize, kind_cap: usize) -> bool {
+        let fx_blocked = self.recent_text_fx.iter().rev().take(fx_cap).any(|&x| x == idx);
+        let kind_blocked = self.recent_text_kinds.iter().rev().take(kind_cap).any(|&k| k == kind);
+        !fx_blocked && !kind_blocked
+    }
+
+    fn draw_text_fx(
+        &mut self,
+        catalog: &[TextFxPreset],
+        scope_key: &str,
+        current_idx: usize,
+        predicate: impl Fn(&TextFxPreset) -> bool,
+    ) -> usize {
+        let pool: Vec<usize> = catalog
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| predicate(f))
+            .map(|(i, _)| i)
+            .collect();
+        if pool.is_empty() {
+            return current_idx;
+        }
+        let distinct_kinds: HashSet<TextFxKind> = pool.iter().map(|&i| catalog[i].kind).collect();
+        let kind_cap = distinct_kinds.len().saturating_sub(1).min(12);
+        let fx_cap = pool.len().saturating_sub(1).min(64);
+
+        if self.overlay_bags.get(scope_key).map(Vec::is_empty).unwrap_or(true) {
+            let mut fresh: Vec<usize> = if pool.len() > 1 {
+                pool.into_iter().filter(|&i| i != current_idx).collect()
+            } else {
+                pool
+            };
+            self.shuffle_slice(&mut fresh);
+            self.overlay_bags.insert(scope_key.to_owned(), fresh);
+        }
+
+        let pos = {
+            let bag = self.overlay_bags.get(scope_key).expect("overlay bag initialized");
+            bag.iter()
+                .rposition(|&idx| idx != current_idx && self.is_text_fx_fresh(idx, catalog[idx].kind, fx_cap, kind_cap))
+                .or_else(|| {
+                    bag.iter()
+                        .rposition(|&idx| idx != current_idx && self.is_text_fx_fresh(idx, catalog[idx].kind, fx_cap.min(16), 1))
+                })
+                .or_else(|| bag.iter().rposition(|&idx| idx != current_idx))
+        };
+        let pick = {
+            let bag = self.overlay_bags.get_mut(scope_key).expect("overlay bag initialized");
+            if let Some(p) = pos {
+                bag.remove(p)
+            } else {
+                bag.pop().unwrap_or(current_idx)
+            }
+        };
+
+        self.record_text_fx(pick, catalog[pick].kind);
+        pick
+    }
+
+    fn draw_transition(&mut self, transitions: &[TransitionPreset], mood_id: &str, current_idx: usize) -> usize {
+        let pool: Vec<usize> = transitions
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.mood == mood_id || t.mood == "all")
+            .map(|(i, _)| i)
+            .collect();
+        if pool.is_empty() {
+            return current_idx.min(transitions.len().saturating_sub(1));
+        }
+        let cap = pool.len().saturating_sub(1).min(18);
+        let key = format!("tr:{mood_id}");
+        if self.transition_bags.get(&key).map(Vec::is_empty).unwrap_or(true) {
+            let mut fresh = pool;
+            self.shuffle_slice(&mut fresh);
+            self.transition_bags.insert(key.clone(), fresh);
+        }
+        let pick = {
+            let bag = self.transition_bags.get_mut(&key).expect("transition bag");
+            let pos = bag
+                .iter()
+                .rposition(|&idx| {
+                    idx != current_idx && !self.recent_transitions.iter().rev().take(cap).any(|&r| r == idx)
+                })
+                .or_else(|| bag.iter().rposition(|&idx| idx != current_idx));
+            if let Some(p) = pos {
+                bag.remove(p)
+            } else {
+                bag.pop().unwrap_or(current_idx)
+            }
+        };
+        Self::push_bounded(&mut self.recent_transitions, pick, 20);
+        pick
+    }
+
+    fn draw_post_fx(
+        &mut self,
+        post_fx_list: &[PostFxPreset],
+        scope_key: &str,
+        current_idx: usize,
+        predicate: impl Fn(&PostFxPreset) -> bool,
+    ) -> usize {
+        let pool: Vec<usize> = post_fx_list
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| predicate(p))
+            .map(|(i, _)| i)
+            .collect();
+        if pool.is_empty() {
+            return current_idx;
+        }
+        let cap = pool.len().saturating_sub(1).min(20);
+        if self.post_fx_bags.get(scope_key).map(Vec::is_empty).unwrap_or(true) {
+            let mut fresh = pool;
+            self.shuffle_slice(&mut fresh);
+            self.post_fx_bags.insert(scope_key.to_owned(), fresh);
+        }
+        let pick = {
+            let bag = self.post_fx_bags.get_mut(scope_key).expect("post_fx bag");
+            let pos = bag
+                .iter()
+                .rposition(|&idx| {
+                    idx != current_idx && !self.recent_post_fx.iter().rev().take(cap).any(|&r| r == idx)
+                })
+                .or_else(|| bag.iter().rposition(|&idx| idx != current_idx));
+            if let Some(p) = pos {
+                bag.remove(p)
+            } else {
+                bag.pop().unwrap_or(current_idx)
+            }
+        };
+        Self::push_bounded(&mut self.recent_post_fx, pick, 24);
+        pick
+    }
+
+    fn draw_drop_impact(&mut self, drop_impacts: &[DropImpactPreset]) -> usize {
+        let pool: Vec<usize> = drop_impacts
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| d.id != "auto")
+            .map(|(i, _)| i)
+            .collect();
+        if pool.is_empty() {
+            return 0;
+        }
+        let cap = pool.len().saturating_sub(1).min(24);
+        if self.drop_bag.is_empty() {
+            let mut fresh = pool;
+            self.shuffle_slice(&mut fresh);
+            self.drop_bag = fresh;
+        }
+        let pos = self
+            .drop_bag
+            .iter()
+            .rposition(|&idx| !self.recent_drops.iter().rev().take(cap).any(|&r| r == idx));
+        let pick = if let Some(p) = pos {
+            self.drop_bag.remove(p)
+        } else {
+            self.drop_bag.pop().unwrap_or(1)
+        };
+        Self::push_bounded(&mut self.recent_drops, pick, 24);
+        pick
+    }
+
+    fn draw_palette(&mut self, palette_count: usize, current_idx: Option<usize>) -> usize {
+        if palette_count == 0 {
+            return 0;
+        }
+        let cap = palette_count.saturating_sub(1).min(14);
+        if self.palette_bag.is_empty() {
+            let mut fresh: Vec<usize> = (0..palette_count).collect();
+            self.shuffle_slice(&mut fresh);
+            self.palette_bag = fresh;
+        }
+        let pos = self
+            .palette_bag
+            .iter()
+            .rposition(|&idx| {
+                Some(idx) != current_idx && !self.recent_palettes.iter().rev().take(cap).any(|&r| r == idx)
+            })
+            .or_else(|| self.palette_bag.iter().rposition(|&idx| Some(idx) != current_idx));
+        let pick = if let Some(p) = pos {
+            self.palette_bag.remove(p)
+        } else {
+            self.palette_bag.pop().unwrap_or(0)
+        };
+        Self::push_bounded(&mut self.recent_palettes, pick, 14);
+        pick
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveAudioSource {
+    Demo,
+    Loopback,
+    External,
+    Mixset,
+}
+
+impl ActiveAudioSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Demo => "demo",
+            Self::Loopback => "loopback",
+            Self::External => "external",
+            Self::Mixset => "mixset",
+        }
+    }
+
+    fn from_str_mode(s: &str) -> Self {
+        match s {
+            "demo" => Self::Demo,
+            "external" => Self::External,
+            "mixset" => Self::Mixset,
+            _ => Self::Loopback,
+        }
+    }
+
+    fn label(self, lang: UiLang) -> &'static str {
+        match (lang, self) {
+            (UiLang::Vi, Self::Demo) => "Giả lập",
+            (UiLang::Vi, Self::Loopback) => "Âm thanh màn hình",
+            (UiLang::Vi, Self::External) => "Line-in / Mixer",
+            (UiLang::Vi, Self::Mixset) => "File mixset",
+            (UiLang::En, Self::Demo) => "Demo",
+            (UiLang::En, Self::Loopback) => "Screen Audio",
+            (UiLang::En, Self::External) => "External",
+            (UiLang::En, Self::Mixset) => "Mixset",
+        }
+    }
+}
+
+enum AsyncAiEvent {
+    Status(AiModelStatus),
+    Decision(AiVjDecision, AiModelStatus, bool),
+    WakeDone(AiModelStatus),
+}
+
+/// Prevents rapid sub-second multi-switching (`< 0.68s` burst guard) AND anchors newly arrived
+/// visuals on stage for at least `scene_hold_secs` (default `4.0s`, adjustable `1.0..=15.0s`)
+/// before any automatic, AI Co-Pilot, or Drop switch can replace them.
+struct VisualHoldGuard {
+    last_shader_switch: Option<Instant>,
+    last_overlay_switch: Option<Instant>,
+    last_post_fx_switch: Option<Instant>,
+}
+
+impl VisualHoldGuard {
+    const MIN_BURST_GAP_SECS: f32 = 0.68;
+    const MIN_DIRECT_CLICK_GAP_SECS: f32 = 0.24;
+
+    fn new() -> Self {
+        Self {
+            last_shader_switch: None,
+            last_overlay_switch: None,
+            last_post_fx_switch: None,
+        }
+    }
+
+    #[inline]
+    fn norm_hold(hold_secs: f32) -> f32 {
+        if hold_secs.is_finite() {
+            hold_secs.clamp(1.0, 15.0)
+        } else {
+            4.0
+        }
+    }
+
+    fn remaining_shader_hold(&self, now: Instant, hold_secs: f32) -> f32 {
+        let h = Self::norm_hold(hold_secs);
+        match self.last_shader_switch {
+            Some(t) if now >= t => (h - now.duration_since(t).as_secs_f32()).max(0.0),
+            _ => 0.0,
+        }
+    }
+
+    fn can_auto_switch_shader(&self, now: Instant, hold_secs: f32, transition_active: bool) -> bool {
+        if transition_active {
+            return false;
+        }
+        self.remaining_shader_hold(now, hold_secs) <= 0.0
+    }
+
+    fn can_burst_switch_shader(&self, now: Instant) -> bool {
+        match self.last_shader_switch {
+            Some(t) if now >= t => now.duration_since(t).as_secs_f32() >= Self::MIN_BURST_GAP_SECS,
+            _ => true,
+        }
+    }
+
+    fn can_direct_pick_shader(&self, now: Instant) -> bool {
+        match self.last_shader_switch {
+            Some(t) if now >= t => now.duration_since(t).as_secs_f32() >= Self::MIN_DIRECT_CLICK_GAP_SECS,
+            _ => true,
+        }
+    }
+
+    fn mark_shader_switch(&mut self, now: Instant) {
+        self.last_shader_switch = Some(now);
+    }
+
+    fn can_auto_switch_overlay(&self, now: Instant, hold_secs: f32) -> bool {
+        let h = (Self::norm_hold(hold_secs) * 0.75).max(1.2);
+        match self.last_overlay_switch {
+            Some(t) if now >= t => now.duration_since(t).as_secs_f32() >= h,
+            _ => true,
+        }
+    }
+
+    fn can_burst_switch_overlay(&self, now: Instant) -> bool {
+        match self.last_overlay_switch {
+            Some(t) if now >= t => now.duration_since(t).as_secs_f32() >= 0.55,
+            _ => true,
+        }
+    }
+
+    fn mark_overlay_switch(&mut self, now: Instant) {
+        self.last_overlay_switch = Some(now);
+    }
+
+    fn can_auto_switch_post_fx(&self, now: Instant, hold_secs: f32) -> bool {
+        let h = (Self::norm_hold(hold_secs) * 0.75).max(1.2);
+        match self.last_post_fx_switch {
+            Some(t) if now >= t => now.duration_since(t).as_secs_f32() >= h,
+            _ => true,
+        }
+    }
+
+    fn can_burst_switch_post_fx(&self, now: Instant) -> bool {
+        match self.last_post_fx_switch {
+            Some(t) if now >= t => now.duration_since(t).as_secs_f32() >= 0.55,
+            _ => true,
+        }
+    }
+
+    fn mark_post_fx_switch(&mut self, now: Instant) {
+        self.last_post_fx_switch = Some(now);
+    }
+}
+
+struct KaguraNativeApp {
+    // Persistent Store & Profile
+    store: ProfileStore,
+    profile: KaguraDiskProfile,
+    last_auto_save_check: Instant,
+    brand_saved_flash_until: Option<Instant>,
+
+    // Master GPU & FX Catalogs
+    catalog: ShaderCatalogData,
+    transitions: Vec<TransitionPreset>,
+    post_fx_list: Vec<PostFxPreset>,
+    drop_impacts: Vec<DropImpactPreset>,
+    text_fx_catalog: Vec<TextFxPreset>,
+
+    // Resolved Indices
+    selected_mood_idx: usize,
+    selected_shader_idx: usize,
+    outgoing_shader: Option<(usize, Instant, usize)>, // (prev_shader_idx, started_at, transition_idx)
+    selected_transition_idx: usize,
+    selected_palette_idx: Option<usize>, // None = Auto by Mood
+    selected_post_fx_idx: usize,
+    selected_drop_idx: usize,
+    selected_text_fx_idx: usize,
+
+    // UI Filters & Navigation
+    active_tab: ControlTab,
+    about_open: bool,
+    about_tab: AboutTab,
+    shader_filter: u8,     // 0 = Featured Core (39), 1 = All in Mood (239), 2 = Studio Pack (+200)
+    shader_search: String,
+    transition_filter: u8, // 0 = By Mood, 1 = All (103), 2 = Slash/Doors, 3 = Portal/Swirl, 4 = Laser/Glitch
+    post_fx_filter: u8,    // 0 = By Mood, 1 = All (109), 2 = Core (9), 3 = Optics/Film, 4 = Glitch/Kaleido, 5 = Laser/Drop
+    drop_filter: u8,       // 0 = By Mood, 1 = All (54)
+    overlay_group_tab: u8, // 0 = By Mood, 1 = All (306), 2..6 = 5 Typographic Style Groups
+    text_fx_search: String,
+    new_scene_preset_name: String,
+    new_ov_preset_name: String,
+
+    // Brand Emblem & Live Stage Identity
+    window_icon: Arc<egui::IconData>,
+    app_logo_texture: egui::TextureHandle,
+    live_brand: OverlayBrandSnapshot,
+    logo_texture: Option<egui::TextureHandle>,
+    sample_logo_texture: Option<egui::TextureHandle>,
+    using_sample_logo: bool,
+
+    // Audio & Mixset Engines
+    audio_mgr: AudioEngineManager,
+    mixset_player: MixsetPlayer,
+    dsp_sink: Arc<Mutex<DspFrame>>,
+    audio_source: ActiveAudioSource,
+    audio_devices: Vec<AudioDeviceInfo>,
+    audio_status_note: String,
+
+    // AI Co-Pilot Async Bridge
+    ai_mgr: AiDirectorManager,
+    ai_status: AiModelStatus,
+    ai_last_decision: Option<AiVjDecision>,
+    ai_busy: bool,
+    ai_waking: bool,
+    ai_rx: Receiver<AsyncAiEvent>,
+    ai_tx: Sender<AsyncAiEvent>,
+    ai_last_auto_trigger: Instant,
+
+    // Crowd Hype & Test Drop Runtime
+    hype_runtime: HypeRuntime,
+    drop_override_until: Option<(Instant, usize)>, // (restore_at, saved_post_fx_idx)
+
+    // Non-Repeating Shuffle-Bag + Archetype History Deck & Minimum Visual Hold Guard
+    deck: NonRepeatDeck,
+    hold_guard: VisualHoldGuard,
+    pending_mood_shader_sync: bool,
+    manual_shader_pause_bars: u32,
+    manual_overlay_pause_bars: u32,
+
+    // Multi-Monitor Stage Output State
+    stage_open: bool,
+    stage_fullscreen: bool,
+    stage_applied_fullscreen: Option<bool>,
+    stage_fs_sync_frames: u8,
+    last_stage_px_size: [u32; 2],
+    audit_pure_stage_only: bool,
+    blackout: bool,
+    blackout_alpha: f32,
+    blackout_fade_mode: bool,
+
+    // Optional deterministic 5-Tab GPU screenshot audit (`--capture-5tabs <dir>`)
+    audit_capture_dir: Option<PathBuf>,
+    audit_step: usize,
+    audit_frames_in_step: u32,
+
+    // Timing, AE Timewarp & 64-Band Drum/Bass Envelope
+    start_time: Instant,
+    last_frame: Instant,
+    audio_time: f32,
+    live_speed_mult: f32,
+    fps_smooth: f32,
+    spec_punch_env: f32,
+    spec_bass_env: f32,
+    last_bar_phase: f32,
+    bar_counter: u32,
+}
+
+impl KaguraNativeApp {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        install_vietnamese_fonts(&cc.egui_ctx);
+        apply_studio_graphite_theme(&cc.egui_ctx);
+
+        let catalog = ShaderCatalogData::load_embedded();
+        if let Some(render_state) = &cc.wgpu_render_state {
+            let gpu_state = KaguraGpuState::new(&render_state.device, render_state.target_format);
+            gpu_state.spawn_background_prewarmer(render_state.device.clone(), catalog.shaders.clone());
+            render_state
+                .renderer
+                .write()
+                .callback_resources
+                .insert(gpu_state);
+        }
+
+        let mut store = ProfileStore::discover();
+        let mut profile = store.load();
+        // Ensure legacy WebView2 0.67 render_scale never blurs Native DX12/Vulkan unless iGPU mode is explicitly enabled!
+        if !profile.stage.adaptive.igpu_mode && profile.stage.adaptive.render_scale < 0.80 {
+            profile.stage.adaptive.render_scale = 1.0;
+        }
+        profile.stage.scene_hold_secs = VisualHoldGuard::norm_hold(profile.stage.scene_hold_secs);
+        let transitions = build_transition_catalog();
+        let post_fx_list = build_post_fx_catalog();
+        let drop_impacts = build_drop_impact_catalog();
+        let text_fx_catalog = build_text_fx_catalog();
+
+        let selected_mood_idx = catalog
+            .moods
+            .iter()
+            .position(|m| m.id == profile.stage.mood)
+            .unwrap_or(4);
+        let mood_id = catalog.moods[selected_mood_idx].id.clone();
+        let selected_shader_idx = catalog
+            .shaders
+            .iter()
+            .position(|s| s.id == profile.stage.shader_id)
+            .or_else(|| {
+                profile
+                    .stage
+                    .shader_id
+                    .rsplit_once('_')
+                    .and_then(|(base, _)| catalog.shaders.iter().position(|s| s.master_id.as_deref() == Some(base)))
+            })
+            .or_else(|| catalog.shaders.iter().position(|s| s.mood == mood_id))
+            .unwrap_or(0);
+        let selected_transition_idx = transitions
+            .iter()
+            .position(|t| t.id == profile.stage.transition_id)
+            .unwrap_or(0);
+        let selected_palette_idx = if profile.stage.palette_id == "auto" {
+            None
+        } else {
+            catalog.palettes.iter().position(|p| p.id == profile.stage.palette_id)
+        };
+        let selected_post_fx_idx = post_fx_list
+            .iter()
+            .position(|p| p.id == profile.stage.post_fx_id)
+            .unwrap_or(0);
+        let selected_drop_idx = drop_impacts
+            .iter()
+            .position(|d| d.id == profile.stage.drop_impact_id)
+            .unwrap_or(0);
+        let selected_text_fx_idx = text_fx_catalog
+            .iter()
+            .position(|f| f.id == profile.stage.overlay_effect_id)
+            .or_else(|| text_fx_catalog.iter().position(|f| f.mood == mood_id))
+            .unwrap_or(0);
+        // Default Tab 2 filter to `0` (`Theo Mood`) so effects immediately organize by active Stage Mood!
+        let overlay_group_tab = 0_u8;
+
+        let window_icon = build_native_window_icon();
+        let header_logo_img = build_header_logo_image();
+        let app_logo_texture =
+            cc.egui_ctx
+                .load_texture("kagura_app_emblem", header_logo_img, egui::TextureOptions::LINEAR);
+
+        let live_brand = profile.saved_overlay_brand.clone();
+        let sample_img = load_sample_torii_logo();
+        let sample_logo_texture =
+            Some(cc.egui_ctx.load_texture("kagura_sample_torii", sample_img, egui::TextureOptions::LINEAR));
+        let mut logo_texture = None;
+        let mut using_sample_logo = false;
+        if let Some(lpath) = &live_brand.logo_path {
+            if lpath == "builtin:sample_torii" {
+                using_sample_logo = true;
+            } else if let Ok(cimg) = load_logo_color_image_from_path(std::path::Path::new(lpath)) {
+                logo_texture = Some(cc.egui_ctx.load_texture("kagura_user_logo", cimg, egui::TextureOptions::LINEAR));
+            }
+        }
+
+        let dsp_sink = Arc::new(Mutex::new(DspFrame::default()));
+        let audio_mgr = AudioEngineManager::new();
+        audio_mgr.set_genre_profile(profile.ai_config.profile);
+        let mixset_player = MixsetPlayer::new();
+        let audio_devices = audio_mgr.list_devices().unwrap_or_default();
+
+        let desired_src = ActiveAudioSource::from_str_mode(&profile.audio_prefs.mode);
+        let mut active_src = desired_src;
+        let mut audio_status_note = String::new();
+        match desired_src {
+            ActiveAudioSource::Loopback => {
+                let dev = non_empty_opt(&profile.audio_prefs.loopback_device_id);
+                if let Err(e) = audio_mgr.start(dsp_sink.clone(), AudioMode::Loopback, dev, false) {
+                    let _ = audio_mgr.start(dsp_sink.clone(), AudioMode::Demo, None, profile.audio_prefs.demo_audible);
+                    active_src = ActiveAudioSource::Demo;
+                    audio_status_note = e;
+                }
+            }
+            ActiveAudioSource::External => {
+                let dev = non_empty_opt(&profile.audio_prefs.input_device_id);
+                if let Err(e) = audio_mgr.start(dsp_sink.clone(), AudioMode::External, dev, false) {
+                    let _ = audio_mgr.start(dsp_sink.clone(), AudioMode::Demo, None, profile.audio_prefs.demo_audible);
+                    active_src = ActiveAudioSource::Demo;
+                    audio_status_note = e;
+                }
+            }
+            ActiveAudioSource::Demo => {
+                let _ = audio_mgr.start(dsp_sink.clone(), AudioMode::Demo, None, profile.audio_prefs.demo_audible);
+            }
+            ActiveAudioSource::Mixset => {
+                mixset_player.start_engine(dsp_sink.clone(), audio_mgr.genre_profile_atom());
+            }
+        }
+
+        let ai_mgr = AiDirectorManager::new();
+        let ai_status = ai_mgr.snapshot_cached_status();
+        let (ai_tx, ai_rx) = mpsc::channel();
+        // Probe Ollama status once asynchronously so startup takes <10ms
+        {
+            let mgr_bg = ai_mgr.clone();
+            let cfg_bg = profile.ai_config.clone();
+            let tx_bg = ai_tx.clone();
+            thread::spawn(move || {
+                let st = mgr_bg.set_config(cfg_bg);
+                let _ = tx_bg.send(AsyncAiEvent::Status(st));
+            });
+        }
+
+        let mut deck = NonRepeatDeck::from_entropy();
+        deck.record_shader(selected_shader_idx, catalog.shaders[selected_shader_idx].pipeline_key());
+        deck.record_text_fx(selected_text_fx_idx, text_fx_catalog[selected_text_fx_idx].kind);
+        NonRepeatDeck::push_bounded(&mut deck.recent_transitions, selected_transition_idx, 20);
+        NonRepeatDeck::push_bounded(&mut deck.recent_post_fx, selected_post_fx_idx, 24);
+        if let Some(p_idx) = selected_palette_idx {
+            NonRepeatDeck::push_bounded(&mut deck.recent_palettes, p_idx, 14);
+        }
+
+        let now = Instant::now();
+        Self {
+            store,
+            profile,
+            last_auto_save_check: now,
+            brand_saved_flash_until: None,
+            catalog,
+            transitions,
+            post_fx_list,
+            drop_impacts,
+            text_fx_catalog,
+            selected_mood_idx,
+            selected_shader_idx,
+            outgoing_shader: None,
+            selected_transition_idx,
+            selected_palette_idx,
+            selected_post_fx_idx,
+            selected_drop_idx,
+            selected_text_fx_idx,
+            active_tab: ControlTab::Scenes,
+            about_open: false,
+            about_tab: AboutTab::Overview,
+            shader_filter: 0,
+            shader_search: String::new(),
+            transition_filter: 0,
+            post_fx_filter: 0,
+            drop_filter: 0,
+            overlay_group_tab,
+            text_fx_search: String::new(),
+            new_scene_preset_name: String::new(),
+            new_ov_preset_name: String::new(),
+            window_icon,
+            app_logo_texture,
+            live_brand,
+            logo_texture,
+            sample_logo_texture,
+            using_sample_logo,
+            audio_mgr,
+            mixset_player,
+            dsp_sink,
+            audio_source: active_src,
+            audio_devices,
+            audio_status_note,
+            ai_mgr,
+            ai_status,
+            ai_last_decision: None,
+            ai_busy: false,
+            ai_waking: false,
+            ai_rx,
+            ai_tx,
+            ai_last_auto_trigger: now - Duration::from_secs(10),
+            hype_runtime: HypeRuntime::default(),
+            drop_override_until: None,
+            deck,
+            hold_guard: VisualHoldGuard::new(),
+            pending_mood_shader_sync: false,
+            manual_shader_pause_bars: 0,
+            manual_overlay_pause_bars: 0,
+            stage_open: false,
+            stage_fullscreen: false,
+            stage_applied_fullscreen: None,
+            stage_fs_sync_frames: 0,
+            last_stage_px_size: [1920, 1080],
+            audit_pure_stage_only: false,
+            blackout: false,
+            blackout_alpha: 0.0,
+            blackout_fade_mode: false,
+            audit_capture_dir: parse_audit_capture_dir(),
+            audit_step: 0,
+            audit_frames_in_step: 0,
+            start_time: now,
+            last_frame: now,
+            audio_time: 0.0,
+            live_speed_mult: 1.0,
+            fps_smooth: 60.0,
+            spec_punch_env: 0.0,
+            spec_bass_env: 0.0,
+            last_bar_phase: 0.0,
+            bar_counter: 0,
+        }
+    }
+
+    #[inline]
+    fn lang(&self) -> UiLang {
+        self.profile.ui_lang
+    }
+
+    fn current_mood_id(&self) -> &str {
+        self.catalog
+            .moods
+            .get(self.selected_mood_idx)
+            .map(|m| m.id.as_str())
+            .unwrap_or("cyberpunk")
+    }
+
+    fn active_palette(&self) -> [[f32; 3]; 5] {
+        if let Some(pidx) = self.selected_palette_idx {
+            if let Some(p) = self.catalog.palettes.get(pidx) {
+                return p.colors;
+            }
+        }
+        self.catalog
+            .moods
+            .get(self.selected_mood_idx)
+            .map(|m| m.palette)
+            .unwrap_or([
+                [0.04, 0.02, 0.10],
+                [0.91, 0.36, 0.25],
+                [0.00, 0.85, 1.00],
+                [0.48, 0.17, 1.00],
+                [0.98, 0.96, 1.00],
+            ])
+    }
+
+    fn toggle_stage_fullscreen(&mut self) {
+        if !self.stage_open {
+            self.stage_open = true;
+            self.stage_fullscreen = true;
+            self.stage_applied_fullscreen = None;
+            self.stage_fs_sync_frames = 5;
+        } else {
+            self.stage_fullscreen = !self.stage_fullscreen;
+            self.stage_fs_sync_frames = 5;
+        }
+    }
+
+    fn close_stage_window(&mut self) {
+        self.stage_open = false;
+        self.stage_fullscreen = false;
+        self.stage_applied_fullscreen = None;
+        self.stage_fs_sync_frames = 0;
+    }
+
+    fn switch_shader_with_transition(&mut self, next_idx: usize, now: Instant) {
+        if next_idx >= self.catalog.shaders.len() || next_idx == self.selected_shader_idx {
+            return;
+        }
+        let tr_idx = if self.profile.stage.ai_transition {
+            let mood_id = self.current_mood_id().to_owned();
+            let cur_tr = self
+                .outgoing_shader
+                .map(|(_, _, t)| t)
+                .unwrap_or(self.selected_transition_idx);
+            let picked_tr = self.deck.draw_transition(&self.transitions, &mood_id, cur_tr);
+            self.selected_transition_idx = picked_tr;
+            self.profile.stage.transition_id = self.transitions[picked_tr].id.clone();
+            picked_tr
+        } else {
+            self.selected_transition_idx
+        };
+        let prev = self.selected_shader_idx;
+        self.selected_shader_idx = next_idx;
+        self.profile.stage.shader_id = self.catalog.shaders[next_idx].id.clone();
+        self.deck
+            .record_shader(next_idx, self.catalog.shaders[next_idx].pipeline_key());
+        self.outgoing_shader = Some((prev, now, tr_idx));
+        self.hold_guard.mark_shader_switch(now);
+        self.pending_mood_shader_sync = false;
+    }
+
+    fn select_mood(&mut self, mood_idx: usize, manual: bool, now: Instant) {
+        if mood_idx >= self.catalog.moods.len() {
+            return;
+        }
+        self.selected_mood_idx = mood_idx;
+        let mood_id = self.catalog.moods[mood_idx].id.clone();
+        self.profile.stage.mood = mood_id.clone();
+        if manual {
+            self.manual_shader_pause_bars = 16;
+            self.profile.active_scene_preset_id = None;
+        }
+        let can_switch_sh = if manual {
+            self.hold_guard.can_burst_switch_shader(now)
+        } else {
+            self.hold_guard.can_auto_switch_shader(
+                now,
+                self.profile.stage.scene_hold_secs,
+                self.outgoing_shader.is_some(),
+            )
+        };
+        if can_switch_sh {
+            let next_sh = self.draw_next_shader_from_bag(&mood_id);
+            self.switch_shader_with_transition(next_sh, now);
+        } else if manual {
+            // Coalesce rapid <0.68s multi-mood taps so once the burst settles, stage transitions ONCE cleanly!
+            self.pending_mood_shader_sync = true;
+        }
+
+        // AI Mood Bg Bounce sync
+        if self.profile.stage.ai_bg_bounce {
+            self.profile.stage.bg_bounce = mood_default_bounce(&mood_id);
+        }
+
+        // AI Post-FX Mood Sync (Non-Repeating Shuffle-Bag + Hold Guard!)
+        let can_pfx = if manual {
+            self.hold_guard.can_burst_switch_post_fx(now)
+        } else {
+            self.hold_guard.can_auto_switch_post_fx(now, self.profile.stage.scene_hold_secs)
+        };
+        if self.profile.stage.ai_post_fx && self.drop_override_until.is_none() && can_pfx {
+            let pfx_scope = format!("pfx_mood:{mood_id}");
+            let pick = self
+                .deck
+                .draw_post_fx(&self.post_fx_list, &pfx_scope, self.selected_post_fx_idx, |p| {
+                    p.mood == mood_id
+                });
+            self.selected_post_fx_idx = pick;
+            self.profile.stage.post_fx_id = self.post_fx_list[pick].id.clone();
+            self.hold_guard.mark_post_fx_switch(now);
+        }
+
+        // Independent AI Mood Overlay Style sync (NEVER touches user's DJ text, subtext, logo or size!)
+        let can_ov = if manual {
+            self.hold_guard.can_burst_switch_overlay(now)
+        } else {
+            self.hold_guard.can_auto_switch_overlay(now, self.profile.stage.scene_hold_secs)
+        };
+        if self.profile.stage.ai_overlay_preset_sync && can_ov {
+            let fx_scope = format!("ov_mood:{mood_id}");
+            let pick = self
+                .deck
+                .draw_text_fx(&self.text_fx_catalog, &fx_scope, self.selected_text_fx_idx, |f| {
+                    f.mood == mood_id
+                });
+            self.selected_text_fx_idx = pick;
+            self.profile.stage.overlay_effect_id = self.text_fx_catalog[pick].id.clone();
+            self.hold_guard.mark_overlay_switch(now);
+        }
+    }
+
+    /// Fisher-Yates no-repeat + archetype-spaced shuffle bag per Mood!
+    fn draw_next_shader_from_bag(&mut self, mood_id: &str) -> usize {
+        self.deck.draw_shader(
+            &self.catalog.shaders,
+            mood_id,
+            self.shader_filter,
+            self.selected_shader_idx,
+        )
+    }
+
+    fn draw_next_overlay_fx(&mut self) -> usize {
+        let cur_mood = self.current_mood_id().to_owned();
+        if self.profile.stage.ai_overlay_preset_sync || self.overlay_group_tab == 0 {
+            let scope = format!("ov_mood:{cur_mood}");
+            self.deck
+                .draw_text_fx(&self.text_fx_catalog, &scope, self.selected_text_fx_idx, |f| {
+                    f.mood == cur_mood
+                })
+        } else if self.overlay_group_tab >= 2 {
+            let cur_grp = OverlayGroup::ALL[(self.overlay_group_tab - 2) as usize];
+            let scope = format!("ov_grp:{cur_grp:?}");
+            self.deck
+                .draw_text_fx(&self.text_fx_catalog, &scope, self.selected_text_fx_idx, |f| {
+                    f.group == cur_grp
+                })
+        } else {
+            self.deck
+                .draw_text_fx(&self.text_fx_catalog, "ov_all", self.selected_text_fx_idx, |_| true)
+        }
+    }
+
+    fn trigger_drop_climax(&mut self, now: Instant) {
+        let chosen_drop_idx = if self.drop_impacts[self.selected_drop_idx].id == "auto" {
+            self.deck.draw_drop_impact(&self.drop_impacts)
+        } else {
+            self.selected_drop_idx
+        };
+        let active_drop = self.drop_impacts[chosen_drop_idx].clone();
+        if let Some(pfx_idx) = self.post_fx_list.iter().position(|p| p.id == active_drop.post_fx_id) {
+            let restore_idx = self
+                .drop_override_until
+                .map(|(_, saved)| saved)
+                .unwrap_or(self.selected_post_fx_idx);
+            self.selected_post_fx_idx = pfx_idx;
+            self.drop_override_until = Some((now + Duration::from_millis(3200), restore_idx));
+        }
+        if self.profile.stage.ai_auto_hype {
+            if let Some(hype_id) = active_drop.paired_hype {
+                self.hype_runtime.trigger_by_id(hype_id, now);
+            }
+        }
+    }
+
+    fn request_ai_scene_async(&mut self, dsp: &DspFrame, manual: bool, now: Instant) {
+        if self.ai_busy {
+            return;
+        }
+        if manual {
+            if !self.hold_guard.can_burst_switch_shader(now) {
+                return;
+            }
+        } else if !self.hold_guard.can_auto_switch_shader(
+            now,
+            self.profile.stage.scene_hold_secs,
+            self.outgoing_shader.is_some(),
+        ) {
+            return;
+        }
+        self.ai_busy = true;
+        let mgr = self.ai_mgr.clone();
+        let tx = self.ai_tx.clone();
+        let dsp_clone = dsp.clone();
+        let cur_sh = self
+            .catalog
+            .shaders
+            .get(self.selected_shader_idx)
+            .map(|s| s.id.clone())
+            .unwrap_or_else(|| "cyberpunk_01".to_owned());
+        thread::spawn(move || {
+            if let Ok(dec) = mgr.request_scene(&dsp_clone, &cur_sh) {
+                let st = mgr.snapshot_cached_status();
+                let _ = tx.send(AsyncAiEvent::Decision(dec, st, manual));
+            } else {
+                let st = mgr.snapshot_cached_status();
+                let _ = tx.send(AsyncAiEvent::Status(st));
+            }
+        });
+    }
+
+    fn apply_ai_decision(&mut self, mut dec: AiVjDecision, manual: bool, now: Instant) {
+        let can_switch_sh = if manual {
+            self.hold_guard.can_burst_switch_shader(now)
+        } else {
+            self.hold_guard.can_auto_switch_shader(
+                now,
+                self.profile.stage.scene_hold_secs,
+                self.outgoing_shader.is_some(),
+            )
+        };
+        if !can_switch_sh {
+            return;
+        }
+        if !self.profile.stage.mood_pinned {
+            let mood_str = match dec.mood {
+                MoodId::Zen => "zen",
+                MoodId::Cyberpunk => "cyberpunk",
+                MoodId::Action => "action",
+                MoodId::Euphoric => "euphoric",
+                MoodId::Dark => "dark",
+                MoodId::Retro => "retro",
+            };
+            if let Some(m_idx) = self.catalog.moods.iter().position(|m| m.id == mood_str) {
+                self.selected_mood_idx = m_idx;
+                self.profile.stage.mood = mood_str.to_owned();
+                if self.profile.stage.ai_bg_bounce {
+                    self.profile.stage.bg_bounce =
+                        (mood_default_bounce(mood_str) + if dec.section == SongSection::Drop { 0.25 } else { 0.0 })
+                            .min(1.6);
+                }
+            }
+        }
+
+        let active_mood = self.current_mood_id().to_owned();
+        // Arbitrate AI shader choice through NonRepeatDeck so LRU cache hits or Studio (+200) mode NEVER repeat!
+        let next_shader_idx = self
+            .catalog
+            .shaders
+            .iter()
+            .position(|s| s.id == dec.shader_id)
+            .filter(|&idx| {
+                idx != self.selected_shader_idx
+                    && NonRepeatDeck::shader_matches_filter(&self.catalog.shaders[idx], &active_mood, self.shader_filter)
+                    && self
+                        .deck
+                        .is_shader_fresh(idx, self.catalog.shaders[idx].pipeline_key(), 24, 4)
+            })
+            .unwrap_or_else(|| self.draw_next_shader_from_bag(&active_mood));
+        dec.shader_id = self.catalog.shaders[next_shader_idx].id.clone();
+        self.switch_shader_with_transition(next_shader_idx, now);
+
+        if dec.palette_id == "auto" {
+            self.selected_palette_idx = None;
+            self.profile.stage.palette_id = "auto".to_owned();
+        } else if let Some(p_idx) = self.catalog.palettes.iter().position(|p| p.id == dec.palette_id) {
+            let fresh_p = if self.deck.recent_palettes.iter().rev().take(8).any(|&r| r == p_idx) {
+                self.deck.draw_palette(self.catalog.palettes.len(), self.selected_palette_idx)
+            } else {
+                NonRepeatDeck::push_bounded(&mut self.deck.recent_palettes, p_idx, 14);
+                p_idx
+            };
+            self.selected_palette_idx = Some(fresh_p);
+            self.profile.stage.palette_id = self.catalog.palettes[fresh_p].id.clone();
+            dec.palette_id = self.profile.stage.palette_id.clone();
+        }
+
+        let can_pfx = if manual {
+            self.hold_guard.can_burst_switch_post_fx(now)
+        } else {
+            self.hold_guard.can_auto_switch_post_fx(now, self.profile.stage.scene_hold_secs)
+        };
+        if self.profile.stage.ai_post_fx && self.drop_override_until.is_none() && can_pfx {
+            let is_drop = dec.section == SongSection::Drop;
+            let pfx_idx = self
+                .post_fx_list
+                .iter()
+                .position(|p| p.id == dec.post_fx_mode)
+                .filter(|&idx| {
+                    idx != self.selected_post_fx_idx
+                        && !self.deck.recent_post_fx.iter().rev().take(12).any(|&r| r == idx)
+                })
+                .unwrap_or_else(|| {
+                    if is_drop {
+                        self.deck
+                            .draw_post_fx(&self.post_fx_list, "pfx_ai_drop", self.selected_post_fx_idx, |p| {
+                                matches!(
+                                    p.base_kind,
+                                    crate::gpu_stage::PostFxKind::DropWarp
+                                        | crate::gpu_stage::PostFxKind::DropLaser
+                                        | crate::gpu_stage::PostFxKind::DropPrism
+                                        | crate::gpu_stage::PostFxKind::DropStrobe
+                                )
+                            })
+                    } else {
+                        let scope = format!("pfx_mood:{active_mood}");
+                        self.deck
+                            .draw_post_fx(&self.post_fx_list, &scope, self.selected_post_fx_idx, |p| {
+                                p.mood == active_mood || p.mood == "all"
+                            })
+                    }
+                });
+            NonRepeatDeck::push_bounded(&mut self.deck.recent_post_fx, pfx_idx, 24);
+            self.selected_post_fx_idx = pfx_idx;
+            self.profile.stage.post_fx_id = self.post_fx_list[pfx_idx].id.clone();
+            dec.post_fx_mode = self.profile.stage.post_fx_id.clone();
+            self.hold_guard.mark_post_fx_switch(now);
+        }
+
+        let can_ov = if manual {
+            self.hold_guard.can_burst_switch_overlay(now)
+        } else {
+            self.hold_guard.can_auto_switch_overlay(now, self.profile.stage.scene_hold_secs)
+        };
+        if self.profile.stage.ai_overlay_preset_sync && can_ov {
+            let is_drop = dec.section == SongSection::Drop;
+            let fx_idx = self
+                .text_fx_catalog
+                .iter()
+                .position(|f| f.id == dec.overlay_effect)
+                .filter(|&idx| {
+                    idx != self.selected_text_fx_idx
+                        && (is_drop || self.text_fx_catalog[idx].mood == active_mood)
+                        && self
+                            .deck
+                            .is_text_fx_fresh(idx, self.text_fx_catalog[idx].kind, 32, 10)
+                })
+                .unwrap_or_else(|| {
+                    if is_drop {
+                        self.deck
+                            .draw_text_fx(&self.text_fx_catalog, "ov_ai_drop", self.selected_text_fx_idx, |f| {
+                                f.group == OverlayGroup::Drop
+                            })
+                    } else {
+                        let scope = format!("ov_mood:{active_mood}");
+                        self.deck
+                            .draw_text_fx(&self.text_fx_catalog, &scope, self.selected_text_fx_idx, |f| {
+                                f.mood == active_mood
+                            })
+                    }
+                });
+            self.deck.record_text_fx(fx_idx, self.text_fx_catalog[fx_idx].kind);
+            self.selected_text_fx_idx = fx_idx;
+            self.profile.stage.overlay_effect_id = self.text_fx_catalog[fx_idx].id.clone();
+            dec.overlay_effect = self.profile.stage.overlay_effect_id.clone();
+            self.hold_guard.mark_overlay_switch(now);
+        }
+        self.ai_last_decision = Some(dec);
+    }
+
+    fn switch_audio_source(&mut self, next: ActiveAudioSource) {
+        self.audio_source = next;
+        self.profile.audio_prefs.mode = next.as_str().to_owned();
+        self.audio_status_note.clear();
+
+        match next {
+            ActiveAudioSource::Demo => {
+                self.mixset_player.stop_engine();
+                if let Err(e) = self.audio_mgr.start(
+                    self.dsp_sink.clone(),
+                    AudioMode::Demo,
+                    None,
+                    self.profile.audio_prefs.demo_audible,
+                ) {
+                    self.audio_status_note = e;
+                }
+            }
+            ActiveAudioSource::Loopback => {
+                self.mixset_player.stop_engine();
+                let dev = non_empty_opt(&self.profile.audio_prefs.loopback_device_id);
+                if let Err(e) = self.audio_mgr.start(self.dsp_sink.clone(), AudioMode::Loopback, dev, false) {
+                    self.audio_status_note = e;
+                }
+            }
+            ActiveAudioSource::External => {
+                self.mixset_player.stop_engine();
+                let dev = non_empty_opt(&self.profile.audio_prefs.input_device_id);
+                if let Err(e) = self.audio_mgr.start(self.dsp_sink.clone(), AudioMode::External, dev, false) {
+                    self.audio_status_note = e;
+                }
+            }
+            ActiveAudioSource::Mixset => {
+                self.audio_mgr.stop();
+                self.mixset_player
+                    .start_engine(self.dsp_sink.clone(), self.audio_mgr.genre_profile_atom());
+            }
+        }
+    }
+
+    fn apply_scene_preset(&mut self, preset: &ScenePreset, now: Instant) {
+        self.profile.active_scene_preset_id = Some(preset.id.clone());
+        if let Some(m_idx) = self.catalog.moods.iter().position(|m| m.id == preset.mood) {
+            self.selected_mood_idx = m_idx;
+            self.profile.stage.mood = preset.mood.clone();
+        }
+        self.profile.stage.mood_pinned = preset.mood_pinned;
+        if let Some(s_idx) = self.catalog.shaders.iter().position(|s| s.id == preset.shader_id) {
+            self.switch_shader_with_transition(s_idx, now);
+        }
+        if preset.palette_id == "auto" {
+            self.selected_palette_idx = None;
+        } else {
+            self.selected_palette_idx = self.catalog.palettes.iter().position(|p| p.id == preset.palette_id);
+        }
+        self.profile.stage.palette_id = preset.palette_id.clone();
+        self.profile.stage.hue_shift = preset.hue_shift;
+        if let Some(pfx) = self.post_fx_list.iter().position(|p| p.id == preset.post_fx_id) {
+            self.selected_post_fx_idx = pfx;
+            self.profile.stage.post_fx_id = preset.post_fx_id.clone();
+        }
+        if let Some(tr_idx) = self.transitions.iter().position(|t| t.id == preset.transition_id) {
+            self.selected_transition_idx = tr_idx;
+            self.profile.stage.transition_id = preset.transition_id.clone();
+        }
+        self.profile.stage.intensity = preset.intensity;
+        self.profile.stage.audio_sensitivity = preset.audio_sensitivity;
+        self.profile.stage.text_sensitivity = preset.text_sensitivity;
+        self.profile.stage.bg_bounce = preset.bg_bounce;
+        self.profile.stage.bg_release = preset.bg_release;
+        self.profile.stage.ai_bg_bounce = preset.ai_bg_bounce;
+        self.profile.stage.auto_cycle = preset.auto_cycle;
+        self.profile.stage.ai_overlay_preset_sync = preset.ai_overlay_preset_sync;
+        self.profile.stage.overlay_auto_cycle = preset.overlay_auto_cycle;
+        self.profile.stage.overlay_cycle_scope = preset.overlay_cycle_scope.clone();
+        self.profile.stage.overlay_cycle_bars = preset.overlay_cycle_bars;
+        if let Some(fx_idx) = self.text_fx_catalog.iter().position(|f| f.id == preset.overlay_effect_id) {
+            self.selected_text_fx_idx = fx_idx;
+            self.profile.stage.overlay_effect_id = preset.overlay_effect_id.clone();
+        }
+        self.profile.stage.motion = preset.motion.clone();
+    }
+
+    fn update_envelopes_and_choreography(&mut self, dsp: &DspFrame, dt: f32, now: Instant) {
+        // Drain async AI worker messages
+        while let Ok(ev) = self.ai_rx.try_recv() {
+            match ev {
+                AsyncAiEvent::Status(st) => {
+                    self.ai_status = st;
+                    self.ai_busy = false;
+                }
+                AsyncAiEvent::Decision(dec, st, manual) => {
+                    self.ai_status = st;
+                    self.ai_busy = false;
+                    self.apply_ai_decision(dec, manual, now);
+                }
+                AsyncAiEvent::WakeDone(st) => {
+                    self.ai_status = st;
+                    self.ai_waking = false;
+                }
+            }
+        }
+
+        // Restore temporary Drop Post-FX override when expired
+        if let Some((until, saved_idx)) = self.drop_override_until {
+            if now >= until {
+                self.selected_post_fx_idx = saved_idx.min(self.post_fx_list.len() - 1);
+                self.drop_override_until = None;
+            }
+        }
+
+        // Smooth blackout alpha (instant on `B`, smooth 0.6s fade on `Shift+B`)
+        let target_blk = if self.blackout { 1.0 } else { 0.0 };
+        if self.blackout_fade_mode {
+            self.blackout_alpha += (target_blk - self.blackout_alpha) * (1.0 - (-dt / 0.22).exp());
+        } else {
+            self.blackout_alpha = target_blk;
+        }
+
+        // Prune expired One-Shot Crowd Hype triggers
+        self.hype_runtime.prune_expired(now);
+
+        // Sample-Accurate Trapcode Sound Keys Drum & Bass Envelopes (`20–215 Hz` 4th-order Cytomic SVF in DspProcessor:
+        // 0.0000 vocal/snare bleed, instant 2.8ms snap attack, and crisp beat-synchronized release!)
+        let sens = self.profile.stage.audio_sensitivity.clamp(0.1, 2.0);
+        let rel_tau = (0.045 + self.profile.stage.bg_release.clamp(0.15, 1.20) * 0.145).clamp(0.055, 0.220);
+
+        let target_punch = (dsp.beat_pulse.max(dsp.kick * 0.88) * sens).clamp(0.0, 1.45);
+        let p_tau = if target_punch >= self.spec_punch_env {
+            0.0028
+        } else {
+            rel_tau
+        };
+        self.spec_punch_env += (target_punch - self.spec_punch_env) * (1.0 - (-dt / p_tau).exp());
+        if self.spec_punch_env < 0.003 {
+            self.spec_punch_env = 0.0;
+        }
+
+        let mut s_low = 0.0_f32;
+        for i in 0..16 {
+            s_low += dsp.spectrum64.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+        }
+        let sub_body = (0.52 * dsp.sub + 0.34 * dsp.bass + 0.14 * (s_low / 16.0)).clamp(0.0, 1.0);
+
+        let target_bass = (sub_body * sens).clamp(0.0, 1.40);
+        let b_tau = if target_bass >= self.spec_bass_env {
+            0.008
+        } else {
+            (rel_tau * 1.25).min(0.26)
+        };
+        self.spec_bass_env += (target_bass - self.spec_bass_env) * (1.0 - (-dt / b_tau).exp());
+        if self.spec_bass_env < 0.003 {
+            self.spec_bass_env = 0.0;
+        }
+
+        // Forward-only AE Timewarp integration (never steps time backward!)
+        let base_spd = self.profile.stage.motion.base_speed.clamp(0.25, 2.0);
+        let react = if self.profile.stage.motion.beat_speed_sync {
+            1.0 + self.spec_punch_env * self.profile.stage.motion.speed_react.clamp(0.0, 2.0) * 0.65
+        } else {
+            1.0
+        };
+        self.live_speed_mult = (base_spd * react).clamp(0.15, 4.5);
+        self.audio_time += dt * self.live_speed_mult;
+        if self.audio_time > 7200.0 {
+            self.audio_time -= 7200.0;
+        }
+
+        // AI Text Bounce dynamic adaptation
+        if self.profile.stage.ai_text_bounce {
+            let target_tb = (0.35 + 0.55 * dsp.energy).clamp(0.30, 0.95);
+            self.profile.stage.text_sensitivity += (target_tb - self.profile.stage.text_sensitivity) * 0.05;
+        }
+
+        // Bar-1 downbeat & Drop choreography
+        let bar_phase_f32 = dsp.bar_phase as f32;
+        let is_downbeat = bar_phase_f32 < self.last_bar_phase;
+        self.last_bar_phase = bar_phase_f32;
+
+        // Settle any coalesced rapid Mood key taps once the 0.68s sub-second anti-burst window clears!
+        if self.pending_mood_shader_sync && self.hold_guard.can_burst_switch_shader(now) {
+            self.pending_mood_shader_sync = false;
+            let cur_mood = self.current_mood_id().to_owned();
+            if self.catalog.shaders[self.selected_shader_idx].mood != cur_mood {
+                let next_sh = self.draw_next_shader_from_bag(&cur_mood);
+                self.switch_shader_with_transition(next_sh, now);
+            }
+        }
+
+        if is_downbeat {
+            self.bar_counter = self.bar_counter.wrapping_add(1);
+            self.manual_shader_pause_bars = self.manual_shader_pause_bars.saturating_sub(1);
+            self.manual_overlay_pause_bars = self.manual_overlay_pause_bars.saturating_sub(1);
+
+            if self.profile.stage.auto_cycle
+                && self.manual_shader_pause_bars == 0
+                && self.bar_counter.is_multiple_of(8)
+                && self.hold_guard.can_auto_switch_shader(
+                    now,
+                    self.profile.stage.scene_hold_secs,
+                    self.outgoing_shader.is_some(),
+                )
+            {
+                if self.profile.ai_config.auto_co_pilot {
+                    self.request_ai_scene_async(dsp, false, now);
+                    self.ai_last_auto_trigger = now;
+                } else {
+                    let mood_id = self.current_mood_id().to_owned();
+                    let next_sh = self.draw_next_shader_from_bag(&mood_id);
+                    self.switch_shader_with_transition(next_sh, now);
+                }
+            }
+
+            let ov_bars = self.profile.stage.overlay_cycle_bars.max(4);
+            if self.profile.stage.overlay_auto_cycle
+                && self.manual_overlay_pause_bars == 0
+                && self.bar_counter.is_multiple_of(ov_bars)
+                && self
+                    .hold_guard
+                    .can_auto_switch_overlay(now, self.profile.stage.scene_hold_secs)
+            {
+                let next_fx = self.draw_next_overlay_fx();
+                self.selected_text_fx_idx = next_fx;
+                self.profile.stage.overlay_effect_id = self.text_fx_catalog[next_fx].id.clone();
+                self.hold_guard.mark_overlay_switch(now);
+            }
+        }
+
+        // Instant Drop Climax trigger (fires Drop Flash/Post-FX overdrive, and only switches visual if hold window has cleared!)
+        let drop_cd = Duration::from_secs_f32(self.profile.stage.scene_hold_secs.max(2.6));
+        if dsp.drop_impulse > 0.72 && now.duration_since(self.ai_last_auto_trigger) > drop_cd {
+            self.ai_last_auto_trigger = now;
+            self.trigger_drop_climax(now);
+            if self.profile.ai_config.auto_co_pilot {
+                self.request_ai_scene_async(dsp, false, now);
+            }
+        }
+
+        //Adaptive Quality auto-scale if FPS drops below 48 in Auto mode
+        if self.profile.stage.adaptive.mode == "auto" {
+            if self.fps_smooth < 46.0 && self.profile.stage.adaptive.render_scale > 0.71 {
+                self.profile.stage.adaptive.render_scale = 0.70;
+            } else if self.fps_smooth > 58.5 && !self.profile.stage.adaptive.igpu_mode {
+                self.profile.stage.adaptive.render_scale = 1.0;
+            }
+        }
+
+        // Throttled deduplicated auto-save every 1.5s (NOTE: `live_brand` is NOT copied into `saved_overlay_brand` here!)
+        if now.duration_since(self.last_auto_save_check) >= Duration::from_millis(1500) {
+            self.last_auto_save_check = now;
+            let _ = self.store.save_if_changed(&self.profile);
+        }
+    }
+
+    fn build_stage_callback(&mut self, dsp: &DspFrame, frame_id: u64, stage_pixel_size: [u32; 2], now: Instant) -> egui::PaintCallback {
+        let pal = self.active_palette();
+        let mut pal4 = [[0.0f32; 4]; 5];
+        for i in 0..5 {
+            pal4[i] = [pal[i][0], pal[i][1], pal[i][2], 1.0];
+        }
+
+        let scale = if self.profile.stage.adaptive.igpu_mode {
+            self.profile.stage.adaptive.render_scale.min(0.70)
+        } else {
+            self.profile.stage.adaptive.render_scale
+        }
+        .clamp(0.5, 1.0);
+        let target_w = ((stage_pixel_size[0] as f32 * scale).round() as u32).clamp(320, 3840);
+        let target_h = ((stage_pixel_size[1] as f32 * scale).round() as u32).clamp(180, 2160);
+
+        let shader_a = Arc::clone(&self.catalog.shaders[self.selected_shader_idx]);
+        let bg_b = self.profile.stage.bg_bounce;
+        let sens = self.profile.stage.audio_sensitivity.clamp(0.1, 2.0);
+        let true_mid = ((0.40 * dsp.low_mid + 0.60 * dsp.mid) * sens).clamp(0.0, 1.4);
+        let true_high = ((0.55 * dsp.presence + 0.45 * dsp.air) * sens).clamp(0.0, 1.4);
+        let true_energy = (dsp.energy * sens).clamp(0.0, 1.35);
+        let make_u = |sh: &ShaderEntry| GpuUniforms {
+            time_res: [self.audio_time, dsp.bpm.clamp(40.0, 240.0) as f32, target_w as f32, target_h as f32],
+            audio0: [
+                dsp.beat_phase as f32,
+                (self.spec_bass_env * bg_b).clamp(0.0, 1.6),
+                true_mid,
+                true_high,
+            ],
+            audio1: [
+                true_energy,
+                (self.spec_punch_env * bg_b).clamp(0.0, 1.6),
+                dsp.drop_impulse,
+                self.profile.stage.intensity,
+            ],
+            flags: [
+                if self.profile.stage.safe_strobe { 1.0 } else { 0.0 },
+                bg_b,
+                self.blackout_alpha,
+                self.spec_punch_env,
+            ],
+            palette: pal4,
+            params0: sh.params0,
+            params1: sh.params1,
+        };
+        let uniforms_a = make_u(&shader_a);
+
+        // Evaluate active transition
+        let mut trans_algo = 0.0_f32;
+        let mut trans_t = 1.0_f32;
+        let mut trans_params = [0.42, 0.025, 1.0, 1.0];
+        let mut shader_b_pair = None;
+        if let Some((prev_idx, started_at, tr_idx)) = self.outgoing_shader {
+            let tr_preset = &self.transitions[tr_idx.min(self.transitions.len() - 1)];
+            let elapsed = now.duration_since(started_at).as_secs_f32();
+            let t = (elapsed / tr_preset.duration_secs.max(0.05)).clamp(0.0, 1.0);
+            if t < 1.0 {
+                if let Some(sh_b) = self.catalog.shaders.get(prev_idx).cloned() {
+                    let ub = make_u(&sh_b);
+                    shader_b_pair = Some((sh_b, ub));
+                    trans_algo = tr_preset.wgsl_algo as f32;
+                    trans_t = t;
+                    trans_params = tr_preset.params;
+                }
+            } else {
+                self.outgoing_shader = None;
+            }
+        }
+
+        let pfx = &self.post_fx_list[self.selected_post_fx_idx.min(self.post_fx_list.len() - 1)];
+        let drop_flash = if self.drop_override_until.is_some() {
+            self.drop_impacts[self.selected_drop_idx].overdrive[1] - 1.0
+        } else {
+            0.0
+        };
+        let hue_rad = self.profile.stage.hue_shift.to_radians();
+
+        let post = PostCompositeUniforms {
+            res_time: [target_w as f32, target_h as f32, self.audio_time, dsp.beat_phase as f32],
+            mode_trans: [pfx.base_kind.to_index(), 0.0, trans_algo, trans_t],
+            audio_dyn: [
+                self.spec_punch_env.clamp(0.0, 1.2),
+                dsp.drop_impulse.max(if self.drop_override_until.is_some() { 0.65 } else { 0.0 }),
+                self.spec_punch_env,
+                self.spec_bass_env,
+            ],
+            audio_cfg: [
+                dsp.energy,
+                self.profile.stage.intensity,
+                bg_b,
+                if self.profile.stage.safe_strobe { 1.0 } else { 0.0 },
+            ],
+            color_flags: [
+                hue_rad,
+                self.blackout_alpha,
+                self.profile.stage.stage_atmo_mode.strength(),
+                drop_flash.max(0.0),
+            ],
+            trans_params,
+            pfx_params: pfx.params,
+            accent_col: pal4[2],
+            accent2_col: pal4[1],
+        };
+
+        let mut audio_bytes = [0u8; 128];
+        for i in 0..64 {
+            audio_bytes[i] = (dsp.spectrum64.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0) * 255.0) as u8;
+            audio_bytes[64 + i] = (dsp.peak_hold64.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0) * 255.0) as u8;
+        }
+
+        egui_wgpu::Callback::new_paint_callback(
+            egui::Rect::NOTHING,
+            StagePaintCallback {
+                frame_id,
+                target_w,
+                target_h,
+                shader_a,
+                uniforms_a,
+                shader_b: shader_b_pair,
+                post,
+                audio_bytes,
+            },
+        )
+    }
+
+    fn paint_complete_stage_surface(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: egui::Rect,
+        dsp: &DspFrame,
+        frame_id: u64,
+        base_fbo_res: [u32; 2],
+        now: Instant,
+    ) {
+        let mut cb = self.build_stage_callback(dsp, frame_id, base_fbo_res, now);
+        cb.rect = rect;
+        ui.painter().add(cb);
+
+        if self.blackout_alpha >= 0.98 {
+            return;
+        }
+
+        let pal = self.active_palette();
+        let time_s = self.start_time.elapsed().as_secs_f32();
+        let pfx_kind = self.post_fx_list[self.selected_post_fx_idx].base_kind;
+
+        // Layer 2: Crisp Brand Text / Logo Overlay (100% vector DPI-sharp even when background runs at 70% iGPU scale!)
+        if self.profile.stage.overlay_enabled {
+            let use_logo = self.live_brand.display_mode == "logo";
+            let active_logo_tex = if self.using_sample_logo {
+                self.sample_logo_texture.as_ref()
+            } else {
+                self.logo_texture.as_ref().or(self.sample_logo_texture.as_ref())
+            };
+            let preset = &self.text_fx_catalog[self.selected_text_fx_idx.min(self.text_fx_catalog.len() - 1)];
+            let tb = self.profile.stage.text_sensitivity;
+            let params = TextLogoRenderParams {
+                rect,
+                time: time_s,
+                punch: (self.spec_punch_env * tb).clamp(0.0, 1.25),
+                bass: (self.spec_bass_env * tb).clamp(0.0, 1.25),
+                audio_reactive: self.profile.stage.overlay_audio_reactive,
+                affected_by_post_fx: self.profile.stage.overlay_affected_by_post_fx,
+                active_post_fx: pfx_kind,
+                text_scale: self.live_brand.text_scale,
+                logo_scale: self.live_brand.logo_scale,
+                dj_text: &self.live_brand.text,
+                sub_text: &self.live_brand.subtext,
+                use_logo,
+                logo_texture: active_logo_tex,
+                palette: pal,
+                preset,
+            };
+            paint_text_logo_overlay(ui.painter(), &params);
+        }
+
+        // Layer 3: Live DJ Crowd Hype Pads (20 effects)
+        paint_active_hype_effects(
+            ui.painter(),
+            rect,
+            &self.hype_runtime,
+            now,
+            time_s,
+            self.spec_punch_env,
+            self.profile.stage.safe_strobe,
+            &self.profile.stage.shoutout_text,
+            pal,
+        );
+    }
+
+    fn handle_global_hotkeys(&mut self, ctx: &egui::Context, now: Instant) {
+        // F11 & Esc always work even when an input box has focus
+        if ctx.input(|i| i.key_pressed(egui::Key::F11)) {
+            self.toggle_stage_fullscreen();
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.about_open {
+                self.about_open = false;
+            } else if !self.hype_runtime.active.is_empty() {
+                self.hype_runtime.clear_all();
+            }
+        }
+
+        // CRITICAL `isTyping` Guard: never fire stage hotkeys while DJ is typing text/search/shoutout!
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+
+        ctx.input(|i| {
+            // Alt + 1..5 -> Switch 5 Control Tabs
+            if i.modifiers.alt {
+                for (idx, key) in [
+                    egui::Key::Num1,
+                    egui::Key::Num2,
+                    egui::Key::Num3,
+                    egui::Key::Num4,
+                    egui::Key::Num5,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if i.key_pressed(key) {
+                        self.active_tab = ControlTab::ALL[idx];
+                    }
+                }
+                return;
+            }
+
+            // Space -> Instant Main Text / Logo toggle
+            if i.key_pressed(egui::Key::Space) {
+                self.profile.stage.overlay_enabled = !self.profile.stage.overlay_enabled;
+            }
+
+            // B / Shift+B -> Instant Blackout / Smooth Fade Blackout
+            if i.key_pressed(egui::Key::B) {
+                self.blackout_fade_mode = i.modifiers.shift;
+                self.blackout = !self.blackout;
+            }
+
+            // 1..6 -> Switch 6 Stage Moods
+            for (m_idx, key) in [
+                egui::Key::Num1,
+                egui::Key::Num2,
+                egui::Key::Num3,
+                egui::Key::Num4,
+                egui::Key::Num5,
+                egui::Key::Num6,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if i.key_pressed(key) {
+                    self.select_mood(m_idx, true, now);
+                }
+            }
+
+            // P / Shift+P -> Cycle Color Palette
+            if i.key_pressed(egui::Key::P) {
+                let total = self.catalog.palettes.len() + 1; // 0 = Auto, 1..=N = palettes
+                let cur = self.selected_palette_idx.map(|x| x + 1).unwrap_or(0);
+                let next = if i.modifiers.shift {
+                    (cur + total - 1) % total
+                } else {
+                    (cur + 1) % total
+                };
+                if next == 0 {
+                    self.selected_palette_idx = None;
+                    self.profile.stage.palette_id = "auto".to_owned();
+                } else {
+                    self.selected_palette_idx = Some(next - 1);
+                    self.profile.stage.palette_id = self.catalog.palettes[next - 1].id.clone();
+                }
+            }
+
+            // X -> Cycle Post-FX (Non-Repeating Shuffle-Bag + Anti-Burst Guard!)
+            if i.key_pressed(egui::Key::X) && self.hold_guard.can_burst_switch_post_fx(now) {
+                let pick = self
+                    .deck
+                    .draw_post_fx(&self.post_fx_list, "pfx_all", self.selected_post_fx_idx, |_| true);
+                self.selected_post_fx_idx = pick;
+                self.profile.stage.post_fx_id = self.post_fx_list[pick].id.clone();
+                self.drop_override_until = None;
+                self.hold_guard.mark_post_fx_switch(now);
+            }
+
+            // \ -> Cycle Text/Logo Effect (Non-Repeating Engine-Spaced Shuffle-Bag + Anti-Burst Guard!)
+            if i.key_pressed(egui::Key::Backslash) && self.hold_guard.can_burst_switch_overlay(now) {
+                let next_fx = self.draw_next_overlay_fx();
+                self.selected_text_fx_idx = next_fx;
+                self.profile.stage.overlay_effect_id = self.text_fx_catalog[next_fx].id.clone();
+                self.hold_guard.mark_overlay_switch(now);
+            }
+
+            // [ / ] -> Previous / Next Overlay Style Preset
+            if !self.profile.overlay_presets.is_empty() && self.hold_guard.can_burst_switch_overlay(now) {
+                if i.key_pressed(egui::Key::OpenBracket) {
+                    let n = self.profile.overlay_presets.len();
+                    let next = (self.profile.overlay_preset_index + n - 1) % n;
+                    self.apply_overlay_style_preset(next);
+                    self.hold_guard.mark_overlay_switch(now);
+                }
+                if i.key_pressed(egui::Key::CloseBracket) {
+                    let n = self.profile.overlay_presets.len();
+                    let next = (self.profile.overlay_preset_index + 1) % n;
+                    self.apply_overlay_style_preset(next);
+                    self.hold_guard.mark_overlay_switch(now);
+                }
+            }
+
+            // 20 Crowd Hype Pads (`Q..T / Y..P / A..G / H..;`)
+            for spec in &CROWD_HYPE_SPECS {
+                match spec.kind {
+                    HypeTriggerKind::OneShot | HypeTriggerKind::Toggle => {
+                        if i.key_pressed(spec.egui_key) {
+                            self.hype_runtime.trigger_oneshot_or_toggle(spec, now);
+                        }
+                    }
+                    HypeTriggerKind::Hold => {
+                        let down = i.key_down(spec.egui_key);
+                        if down || self.hype_runtime.is_active(spec.id) {
+                            self.hype_runtime.set_hold_state(spec, Some(down), None, now);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    fn apply_overlay_style_preset(&mut self, idx: usize) {
+        if let Some(p) = self.profile.overlay_presets.get(idx).cloned() {
+            self.profile.overlay_preset_index = idx;
+            if let Some(fx_idx) = self.text_fx_catalog.iter().position(|f| f.id == p.effect) {
+                self.selected_text_fx_idx = fx_idx;
+                self.deck.record_text_fx(fx_idx, self.text_fx_catalog[fx_idx].kind);
+                self.profile.stage.overlay_effect_id = p.effect;
+                self.profile.stage.overlay_affected_by_post_fx = p.affected_by_post_fx;
+                self.profile.stage.overlay_audio_reactive = p.audio_reactive;
+            }
+        }
+    }
+
+    // =========================================================================
+    // UI RENDERERS — 100% APPLE PRO-APP STUDIO GRAPHITE 5-TAB CONSOLE
+    // =========================================================================
+
+    fn render_top_header(&mut self, ctx: &egui::Context, dsp: &DspFrame) {
+        let lang = self.lang();
+        egui::TopBottomPanel::top("kagura_pro_header")
+            .exact_height(48.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(COL_BG)
+                    .inner_margin(egui::Margin::symmetric(10, 6)),
+            )
+            .show_separator_line(false)
+            .show(ctx, |ui| {
+                glass_card(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+
+                        // 1. Bespoke Cyber-Torii App Emblem + Title
+                        paint_app_logo_badge(ui, Some(&self.app_logo_texture), 22.0);
+                        ui.label(
+                            egui::RichText::new("KAGURA VJ")
+                                .size(13.2)
+                                .strong()
+                                .color(egui::Color32::WHITE),
+                        );
+
+                        // 2. Clean Live Audio Source Chip -> Click jumps to Tab 5
+                        let status_txt = match self.audio_source {
+                            ActiveAudioSource::Loopback | ActiveAudioSource::External => {
+                                format!("● {} · {}", platform_audio_backend_label(), self.audio_source.label(lang))
+                            }
+                            ActiveAudioSource::Mixset | ActiveAudioSource::Demo => {
+                                format!("● {}", self.audio_source.label(lang))
+                            }
+                        };
+                        let chip_btn = egui::Button::new(egui::RichText::new(status_txt).size(11.0).color(COL_INK_SEC))
+                            .fill(COL_WELL)
+                            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(38, 40, 46)))
+                            .corner_radius(6.0);
+                        if ui
+                            .add(chip_btn)
+                            .on_hover_text(tr(
+                                lang,
+                                "Nhấp để mở nhanh cài đặt Nguồn âm thanh",
+                                "Click to jump to Audio input settings",
+                            ))
+                            .clicked()
+                        {
+                            self.active_tab = ControlTab::System;
+                        }
+
+                        // 3. Single-Click Instant BPM · Tap Meter with Live Kick Beat-Lock Indicator
+                        let beat_hit = self.spec_punch_env > 0.42;
+                        let beat_glyph = if beat_hit { "●" } else { "○" };
+                        let bpm_label = format!("{beat_glyph} BPM {:3.0} │ Tap", dsp.bpm.round());
+                        let tap_stroke = if beat_hit {
+                            egui::Stroke::new(1.1_f32, COL_ACCENT)
+                        } else {
+                            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(44, 46, 52))
+                        };
+                        let tap_btn = egui::Button::new(egui::RichText::new(bpm_label).size(11.4).monospace().color(COL_INK))
+                            .fill(COL_WELL)
+                            .stroke(tap_stroke)
+                            .corner_radius(6.0);
+                        if ui
+                            .add(tap_btn)
+                            .on_hover_text(tr(
+                                lang,
+                                "Nhấp liên tiếp theo nhịp nhạc để bắt BPM thủ công",
+                                "Click repeatedly in time with the music to tap BPM",
+                            ))
+                            .clicked()
+                        {
+                            if self.audio_source == ActiveAudioSource::Mixset {
+                                self.mixset_player.tap_tempo(self.start_time.elapsed().as_secs_f64());
+                            } else {
+                                self.audio_mgr.tap_tempo();
+                            }
+                        }
+
+                        // 4. 32-Band After Effects LevelMeter + Peak-Hold Caps
+                        header_level_meter(ui, &dsp.spectrum64, &dsp.peak_hold64);
+
+                        ui.add_space(4.0);
+
+                        // 5. Center 5-Tab Segmented Control
+                        well_tray(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                for (idx, tab) in ControlTab::ALL.into_iter().enumerate() {
+                                    let hint = format!("Alt+{}", idx + 1);
+                                    if seg_btn(ui, self.active_tab == tab, tab.label(lang), &hint) {
+                                        self.active_tab = tab;
+                                    }
+                                }
+                            });
+                        });
+
+                        // 6. Right Performance Action Buttons: Open Stage | Fullscreen | Blackout
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+
+                            // Instant 1-Click Master Blackout [B]
+                            let blk_label = if self.blackout {
+                                tr(lang, "● Mở lại hình", "● Restore stage")
+                            } else {
+                                tr(lang, "● Tắt hình", "● Blackout")
+                            };
+                            let blk_btn = egui::Button::new(
+                                egui::RichText::new(blk_label).size(11.5).strong().color(egui::Color32::WHITE),
+                            )
+                            .fill(if self.blackout { COL_DANGER_BRIGHT } else { COL_DANGER_SOLID })
+                            .corner_radius(6.0);
+                            if ui
+                                .add(blk_btn)
+                                .on_hover_text(tr(
+                                    lang,
+                                    "Nhấp hoặc nhấn B để tắt hình ngay (Shift+B để mờ dần)",
+                                    "Click or press B for instant blackout (Shift+B for smooth fade)",
+                                ))
+                                .clicked()
+                            {
+                                self.blackout_fade_mode = false;
+                                self.blackout = !self.blackout;
+                            }
+
+                            // Fullscreen [F11] — dispatches real OS Borderless Fullscreen command!
+                            let fs_label = if self.stage_fullscreen {
+                                tr(lang, "Thoát toàn màn", "Exit fullscreen")
+                            } else {
+                                tr(lang, "Toàn màn hình", "Fullscreen")
+                            };
+                            if seg_btn_sized(ui, [106.0, 26.0], self.stage_fullscreen, fs_label, "F11") {
+                                self.toggle_stage_fullscreen();
+                            }
+
+                            // Open / Close Stage Window
+                            let stg_label = if self.stage_open {
+                                tr(lang, "● Sân khấu mở", "● Stage live")
+                            } else {
+                                tr(lang, "Mở sân khấu", "Open stage")
+                            };
+                            let stg_fill = if self.stage_open { COL_POSITIVE_SOFT } else { COL_RAISED };
+                            let stg_stroke = if self.stage_open {
+                                egui::Stroke::new(1.2_f32, COL_POSITIVE)
+                            } else {
+                                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(45, 53, 72))
+                            };
+                            let stg_btn = egui::Button::new(
+                                egui::RichText::new(stg_label)
+                                    .size(11.2)
+                                    .color(if self.stage_open { COL_POSITIVE } else { COL_INK }),
+                            )
+                            .fill(stg_fill)
+                            .stroke(stg_stroke)
+                            .corner_radius(6.0);
+                            if ui.add_sized([104.0, 26.0], stg_btn).clicked() {
+                                if self.stage_open {
+                                    self.close_stage_window();
+                                } else {
+                                    self.stage_open = true;
+                                    self.stage_fullscreen = false;
+                                    self.stage_applied_fullscreen = None;
+                                    self.stage_fs_sync_frames = 2;
+                                }
+                            }
+                        });
+                    });
+                });
+            });
+    }
+
+    fn render_footer(&mut self, ctx: &egui::Context) {
+        let lang = self.lang();
+        egui::TopBottomPanel::bottom("kagura_pro_footer")
+            .exact_height(24.0)
+            .frame(egui::Frame::NONE.fill(COL_BG).inner_margin(egui::Margin::symmetric(14, 2)))
+            .show_separator_line(false)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if !self.audio_status_note.is_empty() {
+                        ui.label(egui::RichText::new(&self.audio_status_note).size(10.5).color(COL_INK_MUTED));
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let ver_txt = "Kagura VJ v3.0 · Portable AI";
+                        if ui
+                            .add(
+                                egui::Button::new(egui::RichText::new(ver_txt).size(10.8).color(COL_INK_MUTED))
+                                    .frame(false),
+                            )
+                            .on_hover_text(tr(
+                                lang,
+                                "Mở bảng Giới thiệu chi tiết, tác quyền Trần Bình & miễn trừ trách nhiệm",
+                                "Open detailed About center, Trần Bình copyright & legal disclaimer",
+                            ))
+                            .clicked()
+                        {
+                            self.about_open = true;
+                        }
+                        ui.label(egui::RichText::new("·").size(10.5).color(COL_INK_MUTED));
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(tr(lang, "Giới thiệu & Miễn trừ", "About & Legal"))
+                                        .size(10.8)
+                                        .color(COL_INK_SEC),
+                                )
+                                .frame(false),
+                            )
+                            .clicked()
+                        {
+                            self.about_open = true;
+                        }
+                        ui.label(egui::RichText::new("·").size(10.5).color(COL_INK_MUTED));
+                        ui.label(
+                            egui::RichText::new(tr(lang, "Được tạo bởi Trần Bình", "Created by Trần Bình"))
+                                .size(10.8)
+                                .color(COL_INK_MUTED),
+                        );
+                    });
+                });
+            });
+    }
+
+    fn render_left_dock(&mut self, ctx: &egui::Context, dsp: &DspFrame, frame_id: u64, now: Instant) {
+        let lang = self.lang();
+        // Always render Preview at crisp 1280×720 HD (or exact Stage monitor physical resolution when Stage is live!)
+        let base_res = if self.stage_open {
+            self.last_stage_px_size
+        } else {
+            [1280, 720]
+        };
+
+        egui::SidePanel::left("kagura_left_dock")
+            .exact_width(366.0)
+            .resizable(false)
+            .frame(egui::Frame::NONE.fill(COL_BG).inner_margin(egui::Margin {
+                left: 10,
+                right: 4,
+                top: 2,
+                bottom: 4,
+            }))
+            .show_separator_line(false)
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 7.0;
+
+                // === CARD 1: LIVE STAGE PREVIEW ===
+                glass_card(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    // Preview top row: Mood dot + Mood label | FPS badge
+                    let cur_mood = &self.catalog.moods[self.selected_mood_idx];
+                    ui.horizontal(|ui| {
+                        let (drect, _) = ui.allocate_exact_size(egui::vec2(10.0, 14.0), egui::Sense::hover());
+                        ui.painter()
+                            .circle_filled(drect.center(), 4.0, rgb_to_c32(cur_mood.palette[1]));
+                        ui.label(
+                            egui::RichText::new(mood_display_name(&cur_mood.id, lang))
+                                .size(12.0)
+                                .strong()
+                                .color(egui::Color32::WHITE),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            egui::Frame::NONE
+                                .fill(COL_POSITIVE_SOFT)
+                                .corner_radius(4.0)
+                                .inner_margin(egui::Margin::symmetric(6, 2))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!("{:.0} FPS", self.fps_smooth))
+                                            .size(10.8)
+                                            .monospace()
+                                            .color(COL_POSITIVE),
+                                    );
+                                });
+                        });
+                    });
+
+                    // 16:9 Live GPU Stage Preview
+                    let pw = ui.available_width();
+                    let ph = (pw * 9.0 / 16.0).round();
+                    let (prect, _) = ui.allocate_exact_size(egui::vec2(pw, ph), egui::Sense::hover());
+                    self.paint_complete_stage_surface(ui, prect, dsp, frame_id, base_res, now);
+                    ui.painter().rect_stroke(
+                        prect,
+                        7.0,
+                        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(48, 50, 58)),
+                        egui::StrokeKind::Inside,
+                    );
+                    if self.blackout {
+                        let badge = egui::Rect::from_center_size(prect.center(), egui::vec2(pw * 0.68, 28.0));
+                        ui.painter().rect_filled(badge, 6.0, COL_DANGER_SOLID);
+                        ui.painter().text(
+                            badge.center(),
+                            egui::Align2::CENTER_CENTER,
+                            tr(lang, "Đang tắt hình sân khấu [B]", "Blackout active [B]"),
+                            egui::FontId::proportional(11.5),
+                            egui::Color32::WHITE,
+                        );
+                    }
+
+                    // Quick performance pill bar right below Preview
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        let ov_lbl = format!("{} [Space]", tr(lang, "Chữ/Logo", "Overlay"));
+                        if seg_btn_sized(ui, [118.0, 24.0], self.profile.stage.overlay_enabled, &ov_lbl, "Space") {
+                            self.profile.stage.overlay_enabled = !self.profile.stage.overlay_enabled;
+                        }
+                        if seg_btn_sized(
+                            ui,
+                            [96.0, 24.0],
+                            self.profile.ai_config.auto_co_pilot,
+                            tr(lang, "AI tự phối", "AI Auto"),
+                            "",
+                        ) {
+                            self.profile.ai_config.auto_co_pilot = !self.profile.ai_config.auto_co_pilot;
+                        }
+                        let bar_in_8 = (self.bar_counter % 8) + 1;
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new(format!("{} {bar_in_8}/8", tr(lang, "Nhịp", "Bar")))
+                                    .size(11.0)
+                                    .monospace()
+                                    .color(COL_INK_SEC),
+                            );
+                        });
+                    });
+                });
+
+                // === CARD 2: 6 STAGE MOODS + PIN + TEST DROP ===
+                glass_card(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(tr(lang, "Cảm xúc", "Mood"))
+                                .size(12.2)
+                                .strong()
+                                .color(egui::Color32::WHITE),
+                        );
+                        let sug = mood_id_label(dsp.suggested_mood, lang);
+                        ui.label(
+                            egui::RichText::new(format!("({}: {sug})", tr(lang, "Gợi ý", "Suggested")))
+                                .size(10.8)
+                                .color(COL_INK_MUTED),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let testing_drop = self.drop_override_until.is_some();
+                            let drop_lbl = if testing_drop {
+                                tr(lang, "● Drop!", "● Drop!")
+                            } else {
+                                tr(lang, "Thử Drop", "Test drop")
+                            };
+                            if seg_btn_sized(ui, [74.0, 22.0], testing_drop, drop_lbl, "") {
+                                self.trigger_drop_climax(now);
+                            }
+                            let pin_lbl = if self.profile.stage.mood_pinned {
+                                tr(lang, "Đã ghim", "Pinned")
+                            } else {
+                                tr(lang, "Ghim", "Pin")
+                            };
+                            if seg_btn_sized(ui, [58.0, 22.0], self.profile.stage.mood_pinned, pin_lbl, "") {
+                                self.profile.stage.mood_pinned = !self.profile.stage.mood_pinned;
+                            }
+                        });
+                    });
+
+                    let col_w = (ui.available_width() - 6.0) * 0.5;
+                    egui::Grid::new("left_mood_grid")
+                        .num_columns(2)
+                        .spacing([6.0, 5.0])
+                        .show(ui, |ui| {
+                            let moods_len = self.catalog.moods.len();
+                            let mut clicked_mood = None;
+                            for idx in 0..moods_len {
+                                let m = &self.catalog.moods[idx];
+                                let hk = format!("{}", idx + 1);
+                                if mood_tile(
+                                    ui,
+                                    [col_w, 27.0],
+                                    self.selected_mood_idx == idx,
+                                    m.palette[1],
+                                    mood_display_name(&m.id, lang),
+                                    &hk,
+                                ) {
+                                    clicked_mood = Some(idx);
+                                }
+                                if idx % 2 == 1 {
+                                    ui.end_row();
+                                }
+                            }
+                            if let Some(m_idx) = clicked_mood {
+                                self.select_mood(m_idx, true, now);
+                            }
+                        });
+                });
+
+                // === CARD 3: SCENE PRESETS ===
+                glass_card(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(tr(lang, "Preset sân khấu", "Scene presets"))
+                                .size(12.2)
+                                .strong()
+                                .color(egui::Color32::WHITE),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} {}",
+                                    self.profile.scene_presets.len(),
+                                    tr(lang, "mẫu", "presets")
+                                ))
+                                .size(10.8)
+                                .color(COL_INK_MUTED),
+                            );
+                        });
+                    });
+
+                    let col_w = (ui.available_width() - 6.0) * 0.5;
+                    let mut chosen_preset: Option<ScenePreset> = None;
+                    let mut delete_idx: Option<usize> = None;
+
+                    egui::ScrollArea::vertical()
+                        .id_salt("left_scene_presets_scroll")
+                        .max_height(112.0)
+                        .show(ui, |ui| {
+                            egui::Grid::new("scene_presets_grid")
+                                .num_columns(2)
+                                .spacing([6.0, 5.0])
+                                .show(ui, |ui| {
+                                    for (idx, sp) in self.profile.scene_presets.iter().enumerate() {
+                                        let is_sel = self.profile.active_scene_preset_id.as_deref() == Some(&sp.id);
+                                        let dot = self
+                                            .catalog
+                                            .moods
+                                            .iter()
+                                            .find(|m| m.id == sp.mood)
+                                            .map(|m| rgb_to_c32(m.palette[1]))
+                                            .unwrap_or(COL_ACCENT);
+                                        let title = format!("{}  {:.0}%", sp.name, sp.intensity * 100.0);
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 2.0;
+                                            let w = if sp.built_in { col_w } else { col_w - 20.0 };
+                                            if dot_item_tile(ui, [w, 26.0], is_sel, dot, &title, &sp.name) {
+                                                chosen_preset = Some(sp.clone());
+                                            }
+                                            if !sp.built_in
+                                                && ui
+                                                    .add_sized(
+                                                        [18.0, 26.0],
+                                                        egui::Button::new(egui::RichText::new("×").size(12.0)),
+                                                    )
+                                                    .clicked()
+                                            {
+                                                delete_idx = Some(idx);
+                                            }
+                                        });
+                                        if idx % 2 == 1 {
+                                            ui.end_row();
+                                        }
+                                    }
+                                });
+                        });
+
+                    if let Some(sp) = chosen_preset {
+                        self.apply_scene_preset(&sp, now);
+                    }
+                    if let Some(d_idx) = delete_idx {
+                        self.profile.scene_presets.remove(d_idx);
+                    }
+
+                    // Bottom Save row (single clear action — `AI tự phối` already sits above in Left Dock)
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.new_scene_preset_name)
+                                .hint_text(tr(lang, "Tên preset mới…", "New preset name…"))
+                                .desired_width(ui.available_width() - 72.0),
+                        );
+                        if seg_btn_sized(ui, [66.0, 24.0], false, tr(lang, "Lưu mẫu", "Save"), "") {
+                            let name = if self.new_scene_preset_name.trim().is_empty() {
+                                format!("Preset {}", self.profile.scene_presets.len() + 1)
+                            } else {
+                                self.new_scene_preset_name.trim().to_owned()
+                            };
+                            let id = format!("custom_scene_{}", self.start_time.elapsed().as_millis());
+                            let snap = ScenePreset {
+                                id: id.clone(),
+                                name,
+                                built_in: false,
+                                mood: self.profile.stage.mood.clone(),
+                                mood_pinned: self.profile.stage.mood_pinned,
+                                shader_id: self.profile.stage.shader_id.clone(),
+                                palette_id: self.profile.stage.palette_id.clone(),
+                                hue_shift: self.profile.stage.hue_shift,
+                                post_fx_id: self.profile.stage.post_fx_id.clone(),
+                                transition_id: self.profile.stage.transition_id.clone(),
+                                intensity: self.profile.stage.intensity,
+                                audio_sensitivity: self.profile.stage.audio_sensitivity,
+                                text_sensitivity: self.profile.stage.text_sensitivity,
+                                bg_bounce: self.profile.stage.bg_bounce,
+                                bg_release: self.profile.stage.bg_release,
+                                ai_bg_bounce: self.profile.stage.ai_bg_bounce,
+                                auto_cycle: self.profile.stage.auto_cycle,
+                                ai_overlay_preset_sync: self.profile.stage.ai_overlay_preset_sync,
+                                overlay_auto_cycle: self.profile.stage.overlay_auto_cycle,
+                                overlay_cycle_scope: self.profile.stage.overlay_cycle_scope.clone(),
+                                overlay_cycle_bars: self.profile.stage.overlay_cycle_bars,
+                                overlay_effect_id: self.profile.stage.overlay_effect_id.clone(),
+                                motion: self.profile.stage.motion.clone(),
+                            };
+                            self.profile.scene_presets.push(snap);
+                            self.profile.active_scene_preset_id = Some(id);
+                            self.new_scene_preset_name.clear();
+                            let _ = self.store.save_if_changed(&self.profile);
+                        }
+                    });
+                });
+            });
+    }
+
+    // =========================================================================
+    // TAB 1: SCENES & COLOR (`Cảnh nền & Màu` — Mood-First Studio Layout, Zero Clipping!)
+    // =========================================================================
+    fn render_tab_scenes(&mut self, ui: &mut egui::Ui, now: Instant) {
+        let lang = self.lang();
+        let reset_hint = tr(lang, "Nhấp đúp chuột để về mặc định", "Double-click to reset to default");
+        ui.spacing_mut().item_spacing.y = 6.0;
+
+        let mood_id = self.current_mood_id().to_owned();
+        let mood_dot = rgb_to_c32(self.catalog.moods[self.selected_mood_idx].palette[1]);
+
+        // 1. Shaders Card
+        glass_card(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 5.0;
+            let q = self.shader_search.trim().to_lowercase();
+            let filtered: Vec<(usize, String, String)> = self
+                .catalog
+                .shaders
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| {
+                    if self.shader_filter == 0 && s.mood != mood_id {
+                        return false;
+                    }
+                    if !q.is_empty() && !s.name.to_lowercase().contains(&q) && !s.dj_tag.to_lowercase().contains(&q) {
+                        return false;
+                    }
+                    true
+                })
+                .map(|(i, s)| {
+                    let tip = if s.dj_tag.is_empty() {
+                        format!("{} ({})", s.name, s.gpu_cost)
+                    } else {
+                        format!("{} · {} ({})", s.name, s.dj_tag, s.gpu_cost)
+                    };
+                    (i, s.name.clone(), tip)
+                })
+                .collect();
+
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} ({})",
+                        tr(lang, "Cảnh nền Shader", "Stage Shaders"),
+                        filtered.len(),
+                    ))
+                    .size(12.0)
+                    .strong()
+                    .color(egui::Color32::WHITE),
+                );
+                let cur_sh_name = &self.catalog.shaders[self.selected_shader_idx].name;
+                active_value_badge(ui, cur_sh_name, mood_dot);
+
+                well_tray(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        if mood_filter_pill(ui, self.shader_filter == 0, tr(lang, "Theo Mood", "By Mood"), "") {
+                            self.shader_filter = 0;
+                        }
+                        if seg_btn(ui, self.shader_filter == 1, tr(lang, "Tất cả", "All"), "") {
+                            self.shader_filter = 1;
+                        }
+                    });
+                });
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.shader_search)
+                        .hint_text(tr(lang, "Tìm cảnh…", "Search…"))
+                        .desired_width(120.0),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    pro_switch(
+                        ui,
+                        &mut self.profile.stage.auto_cycle,
+                        tr(lang, "Tự đổi · 8 nhịp", "Auto · 8 bars"),
+                        "",
+                    );
+                    let rem_hold = self
+                        .hold_guard
+                        .remaining_shader_hold(now, self.profile.stage.scene_hold_secs);
+                    if rem_hold > 0.05 {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} {rem_hold:.1}s",
+                                tr(lang, "Giữ:", "Hold:")
+                            ))
+                            .size(10.6)
+                            .monospace()
+                            .color(COL_CYAN),
+                        );
+                    }
+                });
+            });
+
+            let cols = 4usize;
+            let col_w = (ui.available_width() - 18.0) / cols as f32;
+            let mut pick_shader = None;
+            egui::ScrollArea::vertical()
+                .id_salt("tab1_shaders_grid_scroll")
+                .max_height(98.0)
+                .show(ui, |ui| {
+                    egui::Grid::new("tab1_shaders_4col")
+                        .num_columns(cols)
+                        .spacing([6.0, 4.0])
+                        .show(ui, |ui| {
+                            for (pos, (s_idx, name, tip)) in filtered.iter().enumerate() {
+                                if dot_item_tile(ui, [col_w, 24.5], self.selected_shader_idx == *s_idx, mood_dot, name, tip)
+                                {
+                                    pick_shader = Some(*s_idx);
+                                }
+                                if pos % cols == cols - 1 {
+                                    ui.end_row();
+                                }
+                            }
+                        });
+                });
+            if let Some(s_idx) = pick_shader {
+                if self.hold_guard.can_direct_pick_shader(now) {
+                    self.manual_shader_pause_bars = 16;
+                    self.profile.active_scene_preset_id = None;
+                    self.switch_shader_with_transition(s_idx, now);
+                }
+            }
+        });
+
+        // 2. Two-Column Matched Studio Browsers: Transition (103 styles by Mood) & Color Palettes (28 palettes)
+        ui.columns(2, |cols| {
+            // Left: Transition Matrix Browser (103 GPU transitions organized by Mood & Family — zero clunky dropdown!)
+            glass_card(&mut cols[0], |ui| {
+                ui.spacing_mut().item_spacing.y = 5.0;
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(tr(lang, "Chuyển cảnh (103)", "Transitions (103)"))
+                            .size(11.8)
+                            .strong()
+                            .color(egui::Color32::WHITE),
+                    );
+                    let cur_tr = self.transitions[self.selected_transition_idx].label(lang.is_en()).to_owned();
+                    active_value_badge(ui, &cur_tr, COL_ACCENT);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        pro_switch(ui, &mut self.profile.stage.ai_transition, "AI", "");
+                    });
+                });
+
+                well_tray(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        if mood_filter_pill(ui, self.transition_filter == 0, tr(lang, "Theo Mood", "By Mood"), "") {
+                            self.transition_filter = 0;
+                        }
+                        if seg_btn(ui, self.transition_filter == 1, tr(lang, "Tất cả", "All"), "") {
+                            self.transition_filter = 1;
+                        }
+                        if seg_btn(ui, self.transition_filter == 2, tr(lang, "Chém & Cửa", "Slash & Gate"), "") {
+                            self.transition_filter = 2;
+                        }
+                        if seg_btn(ui, self.transition_filter == 3, tr(lang, "Cổng & Xoáy", "Iris & Swirl"), "") {
+                            self.transition_filter = 3;
+                        }
+                        if seg_btn(ui, self.transition_filter == 4, tr(lang, "Laser & Glitch", "Laser & Glitch"), "") {
+                            self.transition_filter = 4;
+                        }
+                    });
+                });
+
+                let tr_filtered: Vec<(usize, String, String)> = self
+                    .transitions
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, tp)| match self.transition_filter {
+                        0 => tp.mood == "all" || tp.mood == mood_id,
+                        2 => matches!(tp.wgsl_algo, 0 | 1 | 2 | 4),
+                        3 => matches!(tp.wgsl_algo, 3 | 5 | 8 | 9),
+                        4 => matches!(tp.wgsl_algo, 6 | 7 | 10 | 11),
+                        _ => true,
+                    })
+                    .map(|(i, tp)| {
+                        let lbl = tp.label(lang.is_en()).to_owned();
+                        let cat = if lang.is_en() { tp.category_en } else { tp.category_vi };
+                        (i, lbl.clone(), format!("{lbl} · {cat}"))
+                    })
+                    .collect();
+
+                let t_cols = 3usize;
+                let tw = (ui.available_width() - 12.0) / t_cols as f32;
+                egui::ScrollArea::vertical()
+                    .id_salt("tab1_transitions_grid_scroll")
+                    .max_height(84.0)
+                    .show(ui, |ui| {
+                        egui::Grid::new("tab1_transitions_3col")
+                            .num_columns(t_cols)
+                            .spacing([5.0, 4.0])
+                            .show(ui, |ui| {
+                                for (pos, (t_idx, lbl, tip)) in tr_filtered.iter().enumerate() {
+                                    let sel = !self.profile.stage.ai_transition && self.selected_transition_idx == *t_idx;
+                                    if dot_item_tile(ui, [tw, 24.0], sel, COL_CYAN, lbl, tip) {
+                                        self.selected_transition_idx = *t_idx;
+                                        self.profile.stage.transition_id = self.transitions[*t_idx].id.clone();
+                                        self.profile.stage.ai_transition = false;
+                                    }
+                                    if pos % t_cols == t_cols - 1 {
+                                        ui.end_row();
+                                    }
+                                }
+                            });
+                    });
+            });
+
+            // Right: Color Palettes Browser (Auto + 27 Curated Palettes in matched 3-column grid)
+            glass_card(&mut cols[1], |ui| {
+                ui.spacing_mut().item_spacing.y = 5.0;
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(tr(lang, "Bảng màu (28)", "Palettes (28)"))
+                            .size(11.8)
+                            .strong()
+                            .color(egui::Color32::WHITE),
+                    );
+                    let cur_pal_name = if let Some(pi) = self.selected_palette_idx {
+                        let p = &self.catalog.palettes[pi];
+                        palette_display_name(&p.id, &p.name, lang).to_owned()
+                    } else {
+                        tr(lang, "Tự theo Mood", "Auto Mood").to_owned()
+                    };
+                    active_value_badge(ui, &cur_pal_name, mood_dot);
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if seg_btn_sized(ui, [82.0, 21.0], false, tr(lang, "Ngẫu nhiên", "Random"), "P")
+                            && !self.catalog.palettes.is_empty()
+                        {
+                            let pick = self
+                                .deck
+                                .draw_palette(self.catalog.palettes.len(), self.selected_palette_idx);
+                            self.selected_palette_idx = Some(pick);
+                            self.profile.stage.palette_id = self.catalog.palettes[pick].id.clone();
+                        }
+                    });
+                });
+
+                let p_cols = 3usize;
+                let pw = (ui.available_width() - 12.0) / p_cols as f32;
+                egui::ScrollArea::vertical()
+                    .id_salt("tab1_palettes_scroll")
+                    .max_height(111.0)
+                    .show(ui, |ui| {
+                        egui::Grid::new("tab1_palettes_3col")
+                            .num_columns(p_cols)
+                            .spacing([5.0, 4.0])
+                            .show(ui, |ui| {
+                                if palette_swatch_tile(
+                                    ui,
+                                    [pw, 24.0],
+                                    self.selected_palette_idx.is_none(),
+                                    None,
+                                    tr(lang, "Tự theo Mood", "Auto Mood"),
+                                ) {
+                                    self.selected_palette_idx = None;
+                                    self.profile.stage.palette_id = "auto".to_owned();
+                                }
+                                for (i, p) in self.catalog.palettes.iter().enumerate() {
+                                    let p_lbl = palette_display_name(&p.id, &p.name, lang);
+                                    if palette_swatch_tile(
+                                        ui,
+                                        [pw, 24.0],
+                                        self.selected_palette_idx == Some(i),
+                                        Some(p.colors),
+                                        p_lbl,
+                                    ) {
+                                        self.selected_palette_idx = Some(i);
+                                        self.profile.stage.palette_id = p.id.clone();
+                                    }
+                                    if (i + 1) % p_cols == p_cols - 1 {
+                                        ui.end_row();
+                                    }
+                                }
+                            });
+                    });
+            });
+        });
+
+        // 3. Post-FX Studio Matrix Browser (109 GPU Modes organized by Mood & Optical Family — zero clunky dropdown!)
+        glass_card(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 5.0;
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(tr(lang, "Hậu kỳ Post-FX (109)", "Post-FX Engine (109)"))
+                        .size(12.0)
+                        .strong()
+                        .color(egui::Color32::WHITE),
+                );
+                let cur_pfx = self.post_fx_list[self.selected_post_fx_idx].label(lang.is_en()).to_owned();
+                active_value_badge(ui, &cur_pfx, COL_ACCENT);
+
+                well_tray(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        if mood_filter_pill(ui, self.post_fx_filter == 0, tr(lang, "Theo Mood", "By Mood"), "") {
+                            self.post_fx_filter = 0;
+                        }
+                        if seg_btn(ui, self.post_fx_filter == 1, tr(lang, "Tất cả", "All"), "") {
+                            self.post_fx_filter = 1;
+                        }
+                        if seg_btn(ui, self.post_fx_filter == 3, tr(lang, "Quang học & Phim", "Optics & Film"), "") {
+                            self.post_fx_filter = 3;
+                        }
+                        if seg_btn(ui, self.post_fx_filter == 4, tr(lang, "Nhiễu & Vạn hoa", "Glitch & Kaleido"), "") {
+                            self.post_fx_filter = 4;
+                        }
+                        if seg_btn(ui, self.post_fx_filter == 5, tr(lang, "Laser & Chấn động", "Laser & Impact"), "") {
+                            self.post_fx_filter = 5;
+                        }
+                    });
+                });
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    pro_switch(
+                        ui,
+                        &mut self.profile.stage.ai_post_fx,
+                        tr(lang, "AI", "AI"),
+                        "",
+                    );
+                    if seg_btn_sized(ui, [76.0, 21.0], false, tr(lang, "Ngẫu nhiên", "Random"), "X")
+                        && self.hold_guard.can_burst_switch_post_fx(now)
+                    {
+                        let pick = self
+                            .deck
+                            .draw_post_fx(&self.post_fx_list, "pfx_all", self.selected_post_fx_idx, |_| true);
+                        self.selected_post_fx_idx = pick;
+                        self.profile.stage.post_fx_id = self.post_fx_list[pick].id.clone();
+                        self.drop_override_until = None;
+                        self.hold_guard.mark_post_fx_switch(now);
+                    }
+                });
+            });
+
+            let pfx_filtered: Vec<(usize, String, String)> = self
+                .post_fx_list
+                .iter()
+                .enumerate()
+                .filter(|(idx, pfx)| match self.post_fx_filter {
+                    0 => pfx.mood == "all" || pfx.mood == mood_id,
+                    2 => *idx < 9,
+                    3 => matches!(
+                        pfx.base_kind,
+                        crate::gpu_stage::PostFxKind::Bloom
+                            | crate::gpu_stage::PostFxKind::Clean
+                            | crate::gpu_stage::PostFxKind::AnimeCel
+                    ),
+                    4 => matches!(
+                        pfx.base_kind,
+                        crate::gpu_stage::PostFxKind::Glitch | crate::gpu_stage::PostFxKind::Kaleidoscope
+                    ),
+                    5 => matches!(
+                        pfx.base_kind,
+                        crate::gpu_stage::PostFxKind::DropWarp
+                            | crate::gpu_stage::PostFxKind::DropLaser
+                            | crate::gpu_stage::PostFxKind::DropPrism
+                            | crate::gpu_stage::PostFxKind::DropStrobe
+                    ),
+                    _ => true,
+                })
+                .map(|(i, pfx)| {
+                    let lbl = pfx.label(lang.is_en()).to_owned();
+                    let grp = if lang.is_en() { pfx.group_en } else { pfx.group_vi };
+                    (i, lbl.clone(), format!("{lbl} · {grp}"))
+                })
+                .collect();
+
+            let cols = 4usize;
+            let col_w = (ui.available_width() - 18.0) / cols as f32;
+            egui::ScrollArea::vertical()
+                .id_salt("tab1_postfx_grid_scroll")
+                .max_height(84.0)
+                .show(ui, |ui| {
+                    egui::Grid::new("tab1_postfx_4col")
+                        .num_columns(cols)
+                        .spacing([6.0, 4.0])
+                        .show(ui, |ui| {
+                            for (pos, (p_idx, lbl, tip)) in pfx_filtered.iter().enumerate() {
+                                if dot_item_tile(
+                                    ui,
+                                    [col_w, 24.0],
+                                    self.selected_post_fx_idx == *p_idx,
+                                    COL_ACCENT,
+                                    lbl,
+                                    tip,
+                                ) {
+                                    self.selected_post_fx_idx = *p_idx;
+                                    self.profile.stage.post_fx_id = self.post_fx_list[*p_idx].id.clone();
+                                    self.drop_override_until = None;
+                                }
+                                if pos % cols == cols - 1 {
+                                    ui.end_row();
+                                }
+                            }
+                        });
+                });
+        });
+
+        // 4. Dedicated Audio Bounce & Optical Grading Card (Generous height, ZERO slider clipping!)
+        glass_card(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            egui::Sides::new().show(
+                ui,
+                |ui| {
+                    ui.label(
+                        egui::RichText::new(tr(
+                            lang,
+                            "Động lực đập nền & Tinh chỉnh hình ảnh",
+                            "Beat Dynamics & Optical Grading",
+                        ))
+                        .size(11.8)
+                        .strong()
+                        .color(egui::Color32::WHITE),
+                    );
+                },
+                |ui| {
+                    well_tray(ui, |ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        if mood_filter_pill(ui, self.profile.stage.ai_bg_bounce, tr(lang, "AI theo Mood", "AI Mood"), "") {
+                            self.profile.stage.ai_bg_bounce = !self.profile.stage.ai_bg_bounce;
+                            if self.profile.stage.ai_bg_bounce {
+                                self.profile.stage.bg_bounce = mood_default_bounce(&mood_id);
+                            }
+                        }
+                        for (val, lbl) in [
+                            (1.35_f32, tr(lang, "Mạnh", "Heavy")),
+                            (0.75, tr(lang, "Vừa phải", "Balanced")),
+                            (0.35, tr(lang, "Nhẹ êm", "Gentle")),
+                            (0.0, tr(lang, "Tắt", "Off")),
+                        ] {
+                            let sel = !self.profile.stage.ai_bg_bounce && (self.profile.stage.bg_bounce - val).abs() < 0.12;
+                            if seg_btn(ui, sel, lbl, "") {
+                                self.profile.stage.ai_bg_bounce = false;
+                                self.profile.stage.bg_bounce = val;
+                            }
+                        }
+                    });
+                    ui.label(
+                        egui::RichText::new(tr(lang, "Mức đập nền:", "Beat bounce:"))
+                            .size(10.8)
+                            .color(COL_INK_SEC),
+                    );
+                },
+            );
+
+            ui.columns(2, |scols| {
+                let hue_txt = format!("{:.0}°", self.profile.stage.hue_shift);
+                pro_slider(
+                    &mut scols[0],
+                    tr(lang, "Xoay sắc độ", "Hue shift"),
+                    &mut self.profile.stage.hue_shift,
+                    -180.0..=180.0,
+                    0.0,
+                    &hue_txt,
+                    reset_hint,
+                );
+                let inten_txt = format!("{:.0}%", self.profile.stage.intensity * 100.0);
+                pro_slider(
+                    &mut scols[0],
+                    tr(lang, "Cường độ hình ảnh", "Effect intensity"),
+                    &mut self.profile.stage.intensity,
+                    0.40..=1.60,
+                    1.05,
+                    &inten_txt,
+                    reset_hint,
+                );
+
+                let sens_txt = format!("{:.0}%", self.profile.stage.audio_sensitivity * 100.0);
+                pro_slider(
+                    &mut scols[1],
+                    tr(lang, "Độ nhạy âm thanh", "Audio sensitivity"),
+                    &mut self.profile.stage.audio_sensitivity,
+                    0.20..=1.80,
+                    1.00,
+                    &sens_txt,
+                    reset_hint,
+                );
+                let eff_rel_ms = (0.045 + self.profile.stage.bg_release.clamp(0.15, 1.20) * 0.145) * 1000.0;
+                let rel_txt = format!("{eff_rel_ms:.0} ms");
+                pro_slider(
+                    &mut scols[1],
+                    tr(lang, "Độ nhả về", "Bounce release"),
+                    &mut self.profile.stage.bg_release,
+                    0.15..=1.20,
+                    0.55,
+                    &rel_txt,
+                    reset_hint,
+                );
+            });
+        });
+    }
+
+    // =========================================================================
+    // TAB 2: TEXT & LOGO (`Chữ & Logo`)
+    // =========================================================================
+    fn render_tab_overlay(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, now: Instant) {
+        let lang = self.lang();
+        let reset_hint = tr(lang, "Nhấp đúp chuột để về mặc định", "Double-click to reset to default");
+        ui.spacing_mut().item_spacing.y = 8.0;
+
+        // 1. Stage Brand Identity Card (Manual Save `savedOverlayBrand`!)
+        glass_card(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 7.0;
+            let is_brand_clean = self.live_brand.approx_eq(&self.profile.saved_overlay_brand);
+            let flash_ok = self.brand_saved_flash_until.map(|u| now < u).unwrap_or(false);
+
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(tr(lang, "Thương hiệu Chữ & Logo", "Stage Brand (Text & Logo)"))
+                        .size(12.5)
+                        .strong()
+                        .color(egui::Color32::WHITE),
+                );
+                let dirty_txt = if flash_ok || is_brand_clean {
+                    tr(lang, "● Đã lưu", "● Saved")
+                } else {
+                    tr(lang, "● Chưa lưu đĩa", "● Unsaved")
+                };
+                let dirty_col = if is_brand_clean { COL_POSITIVE } else { COL_ACCENT };
+                ui.label(egui::RichText::new(dirty_txt).size(10.8).color(dirty_col));
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    pro_switch(
+                        ui,
+                        &mut self.profile.stage.overlay_enabled,
+                        tr(lang, "Hiện lớp phủ [Space]", "Show overlay [Space]"),
+                        "Space",
+                    );
+                });
+            });
+
+            // Mode Segmented + Text Inputs / Logo Upload + Explicit Manual Save Button
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                well_tray(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        if seg_btn(ui, self.live_brand.display_mode == "text", tr(lang, "Chữ DJ", "Text"), "") {
+                            self.live_brand.display_mode = "text".to_owned();
+                        }
+                        if seg_btn(ui, self.live_brand.display_mode == "logo", tr(lang, "Hình Logo", "Logo"), "") {
+                            self.live_brand.display_mode = "logo".to_owned();
+                            if self.logo_texture.is_none() {
+                                self.using_sample_logo = true;
+                                self.live_brand.logo_path = Some("builtin:sample_torii".to_owned());
+                            }
+                        }
+                    });
+                });
+
+                if self.live_brand.display_mode == "text" {
+                    ui.label(egui::RichText::new(tr(lang, "Tên DJ:", "DJ:")).size(11.2).color(COL_INK_SEC));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.live_brand.text)
+                            .hint_text("DJ KAGURA")
+                            .desired_width(155.0),
+                    );
+                    ui.label(egui::RichText::new(tr(lang, "Dòng phụ:", "Sub:")).size(11.2).color(COL_INK_SEC));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.live_brand.subtext)
+                            .hint_text("TOKYO NIGHT")
+                            .desired_width(145.0),
+                    );
+                } else {
+                    if seg_btn_sized(ui, [132.0, 25.0], false, tr(lang, "Tải PNG/JPG/SVG…", "Upload PNG/SVG…"), "") {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("Logo Image", &["png", "svg", "webp", "jpg", "jpeg"])
+                            .pick_file()
+                        {
+                            if let Ok(cimg) = load_logo_color_image_from_path(&path) {
+                                self.logo_texture =
+                                    Some(ctx.load_texture("kagura_user_logo", cimg, egui::TextureOptions::LINEAR));
+                                self.using_sample_logo = false;
+                                self.live_brand.logo_path = Some(path.to_string_lossy().into_owned());
+                            }
+                        }
+                    }
+                    if seg_btn_sized(
+                        ui,
+                        [96.0, 25.0],
+                        self.using_sample_logo,
+                        tr(lang, "Logo mẫu", "Sample logo"),
+                        "",
+                    ) {
+                        self.using_sample_logo = true;
+                        self.live_brand.logo_path = Some("builtin:sample_torii".to_owned());
+                    }
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    let save_btn = egui::Button::new(
+                        egui::RichText::new(tr(lang, "Lưu Chữ & Logo", "Save Text & Logo"))
+                            .size(11.5)
+                            .strong()
+                            .color(egui::Color32::WHITE),
+                    )
+                    .fill(if is_brand_clean { COL_RAISED } else { COL_ACCENT })
+                    .corner_radius(6.0);
+                    if ui.add_sized([124.0, 25.0], save_btn).clicked() {
+                        self.profile.saved_overlay_brand = self.live_brand.clone();
+                        let _ = self.store.save_if_changed(&self.profile);
+                        self.brand_saved_flash_until = Some(now + Duration::from_secs(2));
+                    }
+                    if !is_brand_clean
+                        && seg_btn_sized(ui, [68.0, 25.0], false, tr(lang, "Hoàn tác", "Revert"), "")
+                    {
+                        self.live_brand = self.profile.saved_overlay_brand.clone();
+                    }
+                });
+            });
+
+            // 2-Column Row: Text/Logo Size Slider & Text/Logo Beat Level
+            ui.columns(2, |cols| {
+                if self.live_brand.display_mode == "logo" {
+                    let sz_txt = format!("{:.0}%", self.live_brand.logo_scale * 100.0);
+                    pro_slider(
+                        &mut cols[0],
+                        tr(lang, "Kích thước logo", "Logo size"),
+                        &mut self.live_brand.logo_scale,
+                        0.35..=2.20,
+                        1.0,
+                        &sz_txt,
+                        reset_hint,
+                    );
+                } else {
+                    let sz_txt = format!("{:.0}%", self.live_brand.text_scale * 100.0);
+                    pro_slider(
+                        &mut cols[0],
+                        tr(lang, "Kích thước chữ", "Text size"),
+                        &mut self.live_brand.text_scale,
+                        0.40..=2.20,
+                        1.0,
+                        &sz_txt,
+                        reset_hint,
+                    );
+                }
+
+                cols[1].vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new(tr(lang, "Mức đập chữ/logo", "Text/Logo beat level"))
+                            .size(11.2)
+                            .color(COL_INK_SEC),
+                    );
+                    let levels = [
+                        (0.0_f32, tr(lang, "Tắt", "Off")),
+                        (0.30, tr(lang, "Nhẹ", "Gentle")),
+                        (0.55, tr(lang, "Vừa", "Balanced")),
+                        (0.95, tr(lang, "Mạnh", "Heavy")),
+                    ];
+                    let w5 = (ui.available_width() - 16.0) / 5.0;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        for (val, lbl) in levels {
+                            let is_off = val <= 0.01;
+                            let sel = if is_off {
+                                !self.profile.stage.overlay_audio_reactive
+                                    || (!self.profile.stage.ai_text_bounce
+                                        && self.profile.stage.text_sensitivity < 0.10)
+                            } else {
+                                self.profile.stage.overlay_audio_reactive
+                                    && !self.profile.stage.ai_text_bounce
+                                    && (self.profile.stage.text_sensitivity - val).abs() < 0.10
+                            };
+                            if seg_btn_sized(ui, [w5, 24.0], sel, lbl, "") {
+                                self.profile.stage.ai_text_bounce = false;
+                                self.profile.stage.text_sensitivity = val;
+                                self.profile.stage.overlay_audio_reactive = !is_off;
+                            }
+                        }
+                        let ai_sel = self.profile.stage.overlay_audio_reactive && self.profile.stage.ai_text_bounce;
+                        if seg_btn_sized(ui, [w5, 24.0], ai_sel, "AI", "") {
+                            self.profile.stage.ai_text_bounce = !ai_sel;
+                            if self.profile.stage.ai_text_bounce {
+                                self.profile.stage.overlay_audio_reactive = true;
+                            }
+                        }
+                    });
+                });
+            });
+        });
+
+        // 2. Pure Floating Typography Browser Card (306 FX organized by Mood & Style — ZERO background boxes!)
+        let cur_mood_id = self.current_mood_id().to_owned();
+        let mood_dot = rgb_to_c32(self.catalog.moods[self.selected_mood_idx].palette[1]);
+        glass_card(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            egui::Sides::new().show(
+                ui,
+                |ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} ({})",
+                            tr(lang, "Hiệu ứng Chữ & Logo", "Typography & Logo FX"),
+                            self.text_fx_catalog.len()
+                        ))
+                        .size(12.2)
+                        .strong()
+                        .color(egui::Color32::WHITE),
+                    );
+                    let cur_fx_lbl = self.text_fx_catalog[self.selected_text_fx_idx].label(lang.is_en()).to_owned();
+                    active_value_badge(ui, &cur_fx_lbl, COL_ACCENT);
+                },
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    pro_switch(
+                        ui,
+                        &mut self.profile.stage.overlay_affected_by_post_fx,
+                        tr(lang, "Chịu Post-FX", "Post-FX"),
+                        "",
+                    );
+                    pro_switch(
+                        ui,
+                        &mut self.profile.stage.ai_overlay_preset_sync,
+                        tr(lang, "Theo Mood AI", "AI Mood"),
+                        "",
+                    );
+                    pro_switch(
+                        ui,
+                        &mut self.profile.stage.overlay_auto_cycle,
+                        tr(lang, "Tự đổi FX", "Auto-FX"),
+                        "",
+                    );
+                    well_tray(ui, |ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        if seg_btn(
+                            ui,
+                            self.profile.stage.overlay_cycle_bars == 8,
+                            tr(lang, "8 nhịp", "8 bars"),
+                            "",
+                        ) {
+                            self.profile.stage.overlay_cycle_bars = 8;
+                        }
+                        if seg_btn(
+                            ui,
+                            self.profile.stage.overlay_cycle_bars == 4,
+                            tr(lang, "4 nhịp", "4 bars"),
+                            "",
+                        ) {
+                            self.profile.stage.overlay_cycle_bars = 4;
+                        }
+                    });
+                },
+            );
+
+            // Starter + Custom Overlay Style Preset Pills + Inline Save/Delete
+            let mut chosen_ov_preset = None;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                for (idx, p) in self.profile.overlay_presets.iter().take(6).enumerate() {
+                    if seg_btn_sized(ui, [104.0, 23.0], self.profile.overlay_preset_index == idx, &p.name, "[ / ]") {
+                        chosen_ov_preset = Some(idx);
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    let can_del = self
+                        .profile
+                        .overlay_presets
+                        .get(self.profile.overlay_preset_index)
+                        .map(|p| !p.built_in)
+                        .unwrap_or(false);
+                    if can_del && seg_btn_sized(ui, [68.0, 23.0], false, tr(lang, "Xoá", "Delete"), "") {
+                        self.profile.overlay_presets.remove(self.profile.overlay_preset_index);
+                        self.profile.overlay_preset_index = 0;
+                        let _ = self.store.save_if_changed(&self.profile);
+                    }
+                    if seg_btn_sized(ui, [78.0, 23.0], false, tr(lang, "Lưu mẫu", "Save"), "") {
+                        let name = if self.new_ov_preset_name.trim().is_empty() {
+                            format!("FX {}", self.profile.overlay_presets.len() + 1)
+                        } else {
+                            self.new_ov_preset_name.trim().to_owned()
+                        };
+                        let new_p = OverlayStylePreset {
+                            id: format!("ov_custom_{}", self.start_time.elapsed().as_millis()),
+                            name,
+                            mood: self.profile.stage.mood.clone(),
+                            effect: self.text_fx_catalog[self.selected_text_fx_idx].id.clone(),
+                            affected_by_post_fx: self.profile.stage.overlay_affected_by_post_fx,
+                            audio_reactive: self.profile.stage.overlay_audio_reactive,
+                            built_in: false,
+                        };
+                        self.profile.overlay_presets.push(new_p);
+                        self.profile.overlay_preset_index = self.profile.overlay_presets.len() - 1;
+                        self.profile.saved_overlay_brand = self.live_brand.clone();
+                        self.new_ov_preset_name.clear();
+                        let _ = self.store.save_if_changed(&self.profile);
+                    }
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.new_ov_preset_name)
+                            .hint_text(tr(lang, "Tên mẫu mới…", "Preset name…"))
+                            .desired_width(126.0),
+                    );
+                });
+            });
+            if let Some(idx) = chosen_ov_preset {
+                self.apply_overlay_style_preset(idx);
+            }
+
+            // Mood & Typographic Family Filter Bar (Replaces ugly `DJ Liveset (+200)` dump!)
+            ui.horizontal(|ui| {
+                let cur_mood_lbl = mood_id_label(
+                    match cur_mood_id.as_str() {
+                        "zen" => MoodId::Zen,
+                        "action" => MoodId::Action,
+                        "euphoric" => MoodId::Euphoric,
+                        "dark" => MoodId::Dark,
+                        "retro" => MoodId::Retro,
+                        _ => MoodId::Cyberpunk,
+                    },
+                    lang,
+                );
+                let mood_tab_lbl = format!("{}: {cur_mood_lbl}", tr(lang, "Theo Mood", "Mood"));
+                well_tray(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        if mood_filter_pill(ui, self.overlay_group_tab == 0, &mood_tab_lbl, "") {
+                            self.overlay_group_tab = 0;
+                        }
+                        if seg_btn(ui, self.overlay_group_tab == 1, tr(lang, "Tất cả", "All"), "") {
+                            self.overlay_group_tab = 1;
+                        }
+                        for (g_idx, grp) in OverlayGroup::ALL.into_iter().enumerate() {
+                            let tab_id = (g_idx + 2) as u8;
+                            if seg_btn(ui, self.overlay_group_tab == tab_id, overlay_group_label(grp, lang), "") {
+                                self.overlay_group_tab = tab_id;
+                            }
+                        }
+                    });
+                });
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.text_fx_search)
+                        .hint_text(tr(lang, "Tìm hiệu ứng chữ…", "Search typography FX…"))
+                        .desired_width(ui.available_width()),
+                );
+            });
+
+            let tq = self.text_fx_search.trim().to_lowercase();
+            let filtered_fx: Vec<(usize, String, String, egui::Color32)> = self
+                .text_fx_catalog
+                .iter()
+                .enumerate()
+                .filter(|(_, fx)| {
+                    if !tq.is_empty() {
+                        return fx.name_vi.to_lowercase().contains(&tq)
+                            || fx.name_en.to_lowercase().contains(&tq)
+                            || fx.mood.contains(&tq);
+                    }
+                    match self.overlay_group_tab {
+                        0 => fx.mood == cur_mood_id,
+                        1 => true,
+                        t => fx.group == OverlayGroup::ALL[(t - 2) as usize],
+                    }
+                })
+                .map(|(i, fx)| {
+                    let dot = if fx.mood == cur_mood_id { mood_dot } else { COL_ACCENT };
+                    let lbl = fx.label(lang.is_en()).to_owned();
+                    let tip = format!("{lbl} · {}", fx.style_note);
+                    (i, lbl, tip, dot)
+                })
+                .collect();
+
+            let cols = 4usize;
+            let col_w = (ui.available_width() - 18.0) / cols as f32;
+            egui::ScrollArea::vertical()
+                .id_salt("tab2_fx_grid_scroll")
+                .max_height(242.0)
+                .show(ui, |ui| {
+                    egui::Grid::new("tab2_fx_4col")
+                        .num_columns(cols)
+                        .spacing([6.0, 5.0])
+                        .show(ui, |ui| {
+                            for (pos, (fx_idx, name, tip, dot)) in filtered_fx.iter().enumerate() {
+                                if dot_item_tile(
+                                    ui,
+                                    [col_w, 26.0],
+                                    self.selected_text_fx_idx == *fx_idx,
+                                    *dot,
+                                    name,
+                                    tip,
+                                ) {
+                                    self.manual_overlay_pause_bars = 8;
+                                    self.selected_text_fx_idx = *fx_idx;
+                                    self.deck.record_text_fx(*fx_idx, self.text_fx_catalog[*fx_idx].kind);
+                                    self.profile.stage.overlay_effect_id = self.text_fx_catalog[*fx_idx].id.clone();
+                                    self.profile.stage.overlay_affected_by_post_fx =
+                                        self.text_fx_catalog[*fx_idx].default_post_fx;
+                                }
+                                if pos % cols == cols - 1 {
+                                    ui.end_row();
+                                }
+                            }
+                        });
+                });
+        });
+    }
+
+    // =========================================================================
+    // TAB 3: STAGE & HYPE (`Sân khấu & Hype` — 20 DJ Pads + 54 Drop FX + Shoutout)
+    // =========================================================================
+    fn render_tab_hype(&mut self, ui: &mut egui::Ui, now: Instant) {
+        let lang = self.lang();
+        ui.spacing_mut().item_spacing.y = 8.0;
+
+        // 1. 20 Crowd Hype Pads (4 Rows × 5 Pads)
+        glass_card(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 7.0;
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(tr(
+                        lang,
+                        "Kích hoạt sân khấu (20 FX Hype)",
+                        "Crowd Hype Matrix (20 DJ Pads)",
+                    ))
+                    .size(12.5)
+                    .strong()
+                    .color(egui::Color32::WHITE),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    pro_switch(
+                        ui,
+                        &mut self.profile.stage.ai_auto_hype,
+                        tr(lang, "AI tự Hype khi Drop", "AI Auto-Hype"),
+                        "",
+                    );
+                    if !self.hype_runtime.active.is_empty()
+                        && seg_btn_sized(ui, [96.0, 22.0], false, tr(lang, "Tắt hết [Esc]", "Clear [Esc]"), "Esc")
+                    {
+                        self.hype_runtime.clear_all();
+                    }
+                });
+            });
+
+            let pad_w = (ui.available_width() - 24.0) / 5.0;
+            let pad_h = 62.0;
+            egui::Grid::new("tab3_hype_20_matrix")
+                .num_columns(5)
+                .spacing([6.0, 6.0])
+                .show(ui, |ui| {
+                    for (idx, spec) in CROWD_HYPE_SPECS.iter().enumerate() {
+                        let rem = self.hype_runtime.remaining_fraction(spec.id, now);
+                        let inter = hype_pad_tile(ui, [pad_w, pad_h], spec, rem, lang);
+                        match spec.kind {
+                            HypeTriggerKind::OneShot | HypeTriggerKind::Toggle => {
+                                if inter.clicked {
+                                    self.hype_runtime.trigger_oneshot_or_toggle(spec, now);
+                                }
+                            }
+                            HypeTriggerKind::Hold => {
+                                if inter.pointer_held || self.hype_runtime.is_active(spec.id) {
+                                    self.hype_runtime
+                                        .set_hold_state(spec, None, Some(inter.pointer_held), now);
+                                }
+                            }
+                        }
+                        if idx % 5 == 4 {
+                            ui.end_row();
+                        }
+                    }
+                });
+        });
+
+        // 2. Bottom 2-Column Row: 54 Drop Impact Matrix Browser (by Mood) & Pure-Type DJ Shoutout
+        let cur_mood_id = self.current_mood_id().to_owned();
+        let mood_dot = rgb_to_c32(self.catalog.moods[self.selected_mood_idx].palette[1]);
+        ui.columns(2, |cols| {
+            // Left: Drop Impact Browser (54 FX organized by Mood — zero clunky dropdown!)
+            glass_card(&mut cols[0], |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(tr(
+                            lang,
+                            "Bùng nổ Drop (54 FX)",
+                            "Drop Impacts (54 FX)",
+                        ))
+                        .size(12.0)
+                        .strong()
+                        .color(egui::Color32::WHITE),
+                    );
+                    let cur_drop_lbl = self.drop_impacts[self.selected_drop_idx].label(lang.is_en()).to_owned();
+                    active_value_badge(ui, &cur_drop_lbl, COL_ACCENT);
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if seg_btn_sized(ui, [70.0, 22.0], false, tr(lang, "Thử ngay", "Fire"), "") {
+                            self.trigger_drop_climax(now);
+                        }
+                        well_tray(ui, |ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            if seg_btn(ui, self.drop_filter == 1, tr(lang, "Tất cả", "All"), "") {
+                                self.drop_filter = 1;
+                            }
+                            if mood_filter_pill(ui, self.drop_filter == 0, tr(lang, "Theo Mood", "By Mood"), "") {
+                                self.drop_filter = 0;
+                            }
+                        });
+                    });
+                });
+
+                let drop_filtered: Vec<(usize, String)> = self
+                    .drop_impacts
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, dp)| self.drop_filter == 1 || dp.mood == "all" || dp.mood == cur_mood_id)
+                    .map(|(i, dp)| (i, dp.label(lang.is_en()).to_owned()))
+                    .collect();
+
+                let d_cols = 3usize;
+                let dw = (ui.available_width() - 12.0) / d_cols as f32;
+                egui::ScrollArea::vertical()
+                    .id_salt("tab3_drop_54_grid")
+                    .max_height(114.0)
+                    .show(ui, |ui| {
+                        egui::Grid::new("tab3_drops_3col")
+                            .num_columns(d_cols)
+                            .spacing([5.0, 4.0])
+                            .show(ui, |ui| {
+                                for (pos, (d_idx, lbl)) in drop_filtered.iter().enumerate() {
+                                    if dot_item_tile(
+                                        ui,
+                                        [dw, 24.5],
+                                        self.selected_drop_idx == *d_idx,
+                                        mood_dot,
+                                        lbl,
+                                        lbl,
+                                    ) {
+                                        self.selected_drop_idx = *d_idx;
+                                        self.profile.stage.drop_impact_id = self.drop_impacts[*d_idx].id.clone();
+                                    }
+                                    if pos % d_cols == d_cols - 1 {
+                                        ui.end_row();
+                                    }
+                                }
+                            });
+                    });
+            });
+
+            // Right: Custom DJ Shoutout Text (Key H) + Quick Live Callout Chips
+            glass_card(&mut cols[1], |ui| {
+                ui.spacing_mut().item_spacing.y = 7.0;
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(tr(
+                            lang,
+                            "Lời chào DJ (Phím H)",
+                            "DJ Shoutout (Key H)",
+                        ))
+                        .size(12.0)
+                        .strong()
+                        .color(egui::Color32::WHITE),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if seg_btn_sized(ui, [96.0, 22.0], false, tr(lang, "Phát lời chào", "Trigger [H]"), "H") {
+                            self.hype_runtime
+                                .trigger_by_id(crate::hype_fx::CrowdHypeId::DjShoutout, now);
+                        }
+                    });
+                });
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.profile.stage.shoutout_text)
+                        .hint_text("SHOUTOUT TO THE CROWD!")
+                        .desired_width(ui.available_width()),
+                );
+                let presets = [
+                    "MAKE SOME NOISE!",
+                    "PUT YOUR HANDS UP!",
+                    "TOKYO NIGHT LIVE!",
+                    "THANK YOU ALL!",
+                ];
+                let qw = (ui.available_width() - 6.0) * 0.5;
+                egui::Grid::new("tab3_shoutout_quick_grid")
+                    .num_columns(2)
+                    .spacing([6.0, 5.0])
+                    .show(ui, |ui| {
+                        for (idx, txt) in presets.into_iter().enumerate() {
+                            if seg_btn_sized(ui, [qw, 24.5], self.profile.stage.shoutout_text == txt, txt, "H") {
+                                self.profile.stage.shoutout_text = txt.to_owned();
+                                self.hype_runtime
+                                    .trigger_by_id(crate::hype_fx::CrowdHypeId::DjShoutout, now);
+                            }
+                            if idx % 2 == 1 {
+                                ui.end_row();
+                            }
+                        }
+                    });
+            });
+        });
+    }
+
+    // =========================================================================
+    // TAB 4: AI & MOTION (`AI & Nhịp độ`)
+    // =========================================================================
+    fn render_tab_ai_motion(&mut self, ui: &mut egui::Ui, dsp: &DspFrame, now: Instant) {
+        let lang = self.lang();
+        let reset_hint = tr(lang, "Nhấp đúp chuột để về mặc định", "Double-click to reset to default");
+        ui.spacing_mut().item_spacing.y = 8.0;
+
+        // 1. AI VJ Co-Pilot Card
+        glass_card(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(tr(lang, "Đạo diễn AI VJ", "AI VJ Co-Pilot"))
+                        .size(12.5)
+                        .strong()
+                        .color(egui::Color32::WHITE),
+                );
+                let live_badge = format!(
+                    "{} · {}",
+                    section_label(dsp.song_section, lang),
+                    arc_label(dsp.emotional_arc, lang)
+                );
+                egui::Frame::NONE
+                    .fill(COL_WELL)
+                    .corner_radius(5.0)
+                    .inner_margin(egui::Margin::symmetric(8, 2))
+                    .show(ui, |ui| {
+                        ui.label(egui::RichText::new(live_badge).size(11.0).color(COL_ACCENT));
+                    });
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    pro_switch(
+                        ui,
+                        &mut self.profile.ai_config.auto_co_pilot,
+                        tr(lang, "Tự phối cao trào", "Auto co-pilot"),
+                        "",
+                    );
+                });
+            });
+
+            // Backend Selector + Genre Selector
+            let mut cfg_changed = false;
+            ui.horizontal(|ui| {
+                well_tray(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for (mode, vi, en) in [
+                            (AiBackendMode::EmbeddedNeural, "Neural nhúng sẵn", "Embedded neural"),
+                            (AiBackendMode::AcousticFast, "Acoustic 10Hz", "Acoustic 10Hz"),
+                            (AiBackendMode::OllamaLocal, "Ollama cục bộ", "Ollama local"),
+                        ] {
+                            if seg_btn(ui, self.profile.ai_config.backend == mode, tr(lang, vi, en), "") {
+                                self.profile.ai_config.backend = mode;
+                                cfg_changed = true;
+                            }
+                        }
+                    });
+                });
+
+                ui.add_space(6.0);
+                well_tray(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for prof in [AiGenreProfile::Melodic, AiGenreProfile::EdmHard, AiGenreProfile::Ambient] {
+                            if seg_btn(ui, self.profile.ai_config.profile == prof, genre_label(prof, lang), "") {
+                                self.profile.ai_config.profile = prof;
+                                self.audio_mgr.set_genre_profile(prof);
+                                cfg_changed = true;
+                            }
+                        }
+                    });
+                });
+            });
+
+            // Optional Ollama Local Controls (shown only when OllamaLocal backend is selected!)
+            if self.profile.ai_config.backend == AiBackendMode::OllamaLocal {
+                ui.horizontal(|ui| {
+                    let st_txt = if self.ai_status.ollama_reachable {
+                        tr(lang, "● Trực tuyến", "● Online")
+                    } else {
+                        tr(lang, "○ Chờ sẵn", "○ Standby")
+                    };
+                    let st_col = if self.ai_status.ollama_reachable {
+                        COL_POSITIVE
+                    } else {
+                        COL_INK_MUTED
+                    };
+                    ui.label(egui::RichText::new(st_txt).size(11.2).color(st_col));
+
+                    let cur_m = if self.profile.ai_config.ollama_model.is_empty() {
+                        tr(lang, "Tự chọn model nhẹ", "Auto light model").to_owned()
+                    } else {
+                        self.profile.ai_config.ollama_model.clone()
+                    };
+                    egui::ComboBox::from_id_salt("ollama_model_picker")
+                        .width(180.0)
+                        .selected_text(cur_m)
+                        .show_ui(ui, |ui| {
+                            for m in &self.ai_status.available_models {
+                                if ui.selectable_label(&self.profile.ai_config.ollama_model == m, m).clicked() {
+                                    self.profile.ai_config.ollama_model = m.clone();
+                                    cfg_changed = true;
+                                }
+                            }
+                        });
+
+                    let wake_lbl = if self.ai_waking {
+                        tr(lang, "Đang bật…", "Waking…")
+                    } else {
+                        tr(lang, "Bật Ollama", "Wake Ollama")
+                    };
+                    if seg_btn_sized(ui, [96.0, 24.0], false, wake_lbl, "") && !self.ai_waking {
+                        self.ai_waking = true;
+                        let mgr = self.ai_mgr.clone();
+                        let tx = self.ai_tx.clone();
+                        thread::spawn(move || {
+                            let st = mgr.wake_local_ollama().unwrap_or_else(|_| mgr.status());
+                            let _ = tx.send(AsyncAiEvent::WakeDone(st));
+                        });
+                    }
+
+                    if pro_switch(
+                        ui,
+                        &mut self.profile.ai_config.vram_saver,
+                        tr(lang, "Tiết kiệm VRAM", "VRAM saver"),
+                        "",
+                    ) {
+                        cfg_changed = true;
+                    }
+                });
+            }
+
+            if cfg_changed {
+                let mgr = self.ai_mgr.clone();
+                let cfg = self.profile.ai_config.clone();
+                let tx = self.ai_tx.clone();
+                thread::spawn(move || {
+                    let st = mgr.set_config(cfg);
+                    let _ = tx.send(AsyncAiEvent::Status(st));
+                });
+            }
+
+            // Suggest Scene Button + Live AI Telemetry Box
+            ui.horizontal(|ui| {
+                let btn_txt = if self.ai_busy {
+                    tr(lang, "Đang phân tích…", "Analyzing…")
+                } else {
+                    tr(lang, "+ Gợi ý phối cảnh", "+ AI suggest scene")
+                };
+                let s_btn = egui::Button::new(
+                    egui::RichText::new(btn_txt).size(11.8).strong().color(egui::Color32::WHITE),
+                )
+                .fill(COL_ACCENT)
+                .corner_radius(6.0);
+                if ui.add_sized([148.0, 30.0], s_btn).clicked() {
+                    self.request_ai_scene_async(dsp, true, now);
+                }
+
+                well_tray(ui, |ui| {
+                    ui.set_min_width(ui.available_width() - 8.0);
+                    let summary = if let Some(dec) = &self.ai_last_decision {
+                        format!(
+                            "{}{} ({:.0}%) · {} · {} ms · {} {} · {}",
+                            tr(lang, "AI gợi ý: ", "AI mood: "),
+                            mood_id_label(dec.mood, lang),
+                            (dsp.confidence.max(0.85) * 100.0).min(99.0),
+                            dec.generator,
+                            dec.latency_ms,
+                            self.ai_status.cache_hits,
+                            tr(lang, "đệm", "cache"),
+                            dec.reason_vi
+                        )
+                    } else {
+                        format!(
+                            "{} · 0.05 ms · {}",
+                            self.ai_status.active_model,
+                            tr(
+                                lang,
+                                "Offline · Tự phối ở Cao trào & Drop · Khóa thanh kéo thủ công",
+                                "Offline · Switches on Chorus & Drop · Locks manual sliders"
+                            )
+                        )
+                    };
+                    ui.label(egui::RichText::new(summary).size(11.0).color(COL_INK_SEC));
+                });
+            });
+
+            // AI Choreography Sync Matrix (6 concise toggles)
+            ui.label(
+                egui::RichText::new(tr(lang, "Đồng bộ tự động theo AI", "AI Choreography Sync"))
+                    .size(11.5)
+                    .strong()
+                    .color(COL_INK_SEC),
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(14.0, 6.0);
+                pro_switch(
+                    ui,
+                    &mut self.profile.stage.ai_bg_bounce,
+                    tr(lang, "Đập nền", "Mood bounce"),
+                    "",
+                );
+                pro_switch(
+                    ui,
+                    &mut self.profile.stage.ai_text_bounce,
+                    tr(lang, "Đập chữ", "Text bounce"),
+                    "",
+                );
+                pro_switch(
+                    ui,
+                    &mut self.profile.stage.ai_overlay_preset_sync,
+                    tr(lang, "Mẫu chữ", "Text FX"),
+                    "",
+                );
+                pro_switch(
+                    ui,
+                    &mut self.profile.stage.ai_transition,
+                    tr(lang, "Chuyển cảnh", "Transitions"),
+                    "",
+                );
+                pro_switch(
+                    ui,
+                    &mut self.profile.stage.ai_post_fx,
+                    tr(lang, "Post-FX", "Post-FX"),
+                    "",
+                );
+                pro_switch(
+                    ui,
+                    &mut self.profile.stage.ai_auto_hype,
+                    tr(lang, "Tự kích Hype", "Auto-Hype"),
+                    "",
+                );
+            });
+        });
+
+        // 2. Shader Motion Speed (AE Timewarp) + GPU Stage Atmosphere Engine
+        glass_card(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            egui::Sides::new().show(
+                ui,
+                |ui| {
+                    ui.label(
+                        egui::RichText::new(tr(
+                            lang,
+                            "Tốc độ chuyển động Shader (AE Timewarp)",
+                            "Shader Motion Speed (AE Timewarp)",
+                        ))
+                        .size(12.5)
+                        .strong()
+                        .color(egui::Color32::WHITE),
+                    );
+                },
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    well_tray(ui, |ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        for m in StageAtmosphereMode::ALL.into_iter().rev() {
+                            if seg_btn(ui, self.profile.stage.stage_atmo_mode == m, atmo_mode_label(m, lang), "") {
+                                self.profile.stage.stage_atmo_mode = m;
+                            }
+                        }
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(tr(lang, "Ánh sáng nền:", "Stage light:"))
+                                .size(10.8)
+                                .color(COL_INK_MUTED),
+                        );
+                    });
+                    ui.label(
+                        egui::RichText::new(format!("{:.2}×", self.live_speed_mult))
+                            .size(11.5)
+                            .monospace()
+                            .color(COL_ACCENT),
+                    );
+                    pro_switch(
+                        ui,
+                        &mut self.profile.stage.motion.beat_speed_sync,
+                        tr(lang, "Nhanh chậm theo nhịp", "Beat speed sync"),
+                        "",
+                    );
+                },
+            );
+
+            ui.columns(3, |cols| {
+                let spd_txt = format!("{:.0}%", self.profile.stage.motion.base_speed * 100.0);
+                pro_slider(
+                    &mut cols[0],
+                    tr(lang, "Tốc độ chuyển động", "Motion speed"),
+                    &mut self.profile.stage.motion.base_speed,
+                    0.25..=2.00,
+                    1.05,
+                    &spd_txt,
+                    reset_hint,
+                );
+                let react_txt = format!("{:.0}%", self.profile.stage.motion.speed_react * 100.0);
+                pro_slider(
+                    &mut cols[1],
+                    tr(lang, "Độ nhạy tăng tốc", "Speed reactivity"),
+                    &mut self.profile.stage.motion.speed_react,
+                    0.0..=2.00,
+                    1.20,
+                    &react_txt,
+                    reset_hint,
+                );
+                let rem_h = self
+                    .hold_guard
+                    .remaining_shader_hold(now, self.profile.stage.scene_hold_secs);
+                let hold_txt = if rem_h > 0.05 {
+                    format!("{:.1} s (còn {rem_h:.1}s)", self.profile.stage.scene_hold_secs)
+                } else {
+                    format!("{:.1} s", self.profile.stage.scene_hold_secs)
+                };
+                pro_slider(
+                    &mut cols[2],
+                    tr(lang, "Giữ cảnh mới tối thiểu", "Min visual hold"),
+                    &mut self.profile.stage.scene_hold_secs,
+                    1.0..=15.0,
+                    4.0,
+                    &hold_txt,
+                    reset_hint,
+                );
+            });
+        });
+    }
+
+    // =========================================================================
+    // TAB 5: AUDIO & SYSTEM (`Âm thanh & Hệ thống`)
+    // =========================================================================
+    fn render_tab_system(&mut self, ui: &mut egui::Ui, now: Instant) {
+        let lang = self.lang();
+        ui.spacing_mut().item_spacing.y = 8.0;
+
+        // 1. Audio Source Card (Strictly shows ONLY controls belonging to the active audio mode!)
+        glass_card(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.label(
+                egui::RichText::new(tr(lang, "Nguồn âm thanh", "Audio input"))
+                    .size(12.5)
+                    .strong()
+                    .color(egui::Color32::WHITE),
+            );
+
+            let w4 = (ui.available_width() - 18.0) / 4.0;
+            let mut next_src = None;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for src in [
+                    ActiveAudioSource::Demo,
+                    ActiveAudioSource::Loopback,
+                    ActiveAudioSource::External,
+                    ActiveAudioSource::Mixset,
+                ] {
+                    if seg_btn_sized(ui, [w4, 28.0], self.audio_source == src, src.label(lang), "") {
+                        next_src = Some(src);
+                    }
+                }
+            });
+            if let Some(src) = next_src {
+                self.switch_audio_source(src);
+            }
+
+            // Mode-scoped configuration tray (zero clutter from inactive modes!)
+            well_tray(ui, |ui| {
+                ui.set_min_width(ui.available_width() - 8.0);
+                egui::Frame::NONE.inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
+                    match self.audio_source {
+                        ActiveAudioSource::Demo => {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(tr(
+                                        lang,
+                                        "Xung nhịp thử nghiệm 128 BPM tích hợp sẵn",
+                                        "Built-in 128 BPM test rhythm synth",
+                                    ))
+                                    .size(11.0)
+                                    .color(COL_INK_SEC),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if pro_switch(
+                                        ui,
+                                        &mut self.profile.audio_prefs.demo_audible,
+                                        tr(lang, "Nghe âm giả lập", "Demo audible"),
+                                        "",
+                                    ) {
+                                        self.audio_mgr.set_demo_audible(self.profile.audio_prefs.demo_audible);
+                                    }
+                                });
+                            });
+                        }
+                        ActiveAudioSource::Loopback => {
+                            ui.horizontal(|ui| {
+                                let backend = platform_audio_backend_label();
+                                let dev_lbl = match lang {
+                                    UiLang::Vi => format!("Thiết bị Loopback ({backend}):"),
+                                    UiLang::En => format!("Loopback device ({backend}):"),
+                                };
+                                ui.label(egui::RichText::new(dev_lbl).size(11.2).color(COL_INK_SEC));
+                                let cur_lbl = self
+                                    .audio_devices
+                                    .iter()
+                                    .find(|d| d.kind == "loopback" && d.id == self.profile.audio_prefs.loopback_device_id)
+                                    .map(|d| d.label.clone())
+                                    .unwrap_or_else(|| tr(lang, "Đầu ra mặc định hệ thống", "Default system output").to_owned());
+
+                                let mut restart_loopback = false;
+                                egui::ComboBox::from_id_salt("wasapi_loopback_picker")
+                                    .width(340.0)
+                                    .selected_text(cur_lbl)
+                                    .show_ui(ui, |ui| {
+                                        if ui
+                                            .selectable_label(
+                                                self.profile.audio_prefs.loopback_device_id.is_empty(),
+                                                tr(lang, "Đầu ra mặc định hệ thống", "Default system output"),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.profile.audio_prefs.loopback_device_id.clear();
+                                            restart_loopback = true;
+                                        }
+                                        for dev in self.audio_devices.iter().filter(|d| d.kind == "loopback") {
+                                            let lbl = if dev.is_default {
+                                                format!("{} {}", dev.label, tr(lang, "(Mặc định)", "(Default)"))
+                                            } else {
+                                                dev.label.clone()
+                                            };
+                                            if ui
+                                                .selectable_label(self.profile.audio_prefs.loopback_device_id == dev.id, lbl)
+                                                .clicked()
+                                            {
+                                                self.profile.audio_prefs.loopback_device_id = dev.id.clone();
+                                                restart_loopback = true;
+                                            }
+                                        }
+                                    });
+                                if seg_btn_sized(ui, [78.0, 24.0], false, tr(lang, "Làm mới", "Refresh"), "") {
+                                    self.audio_devices = self.audio_mgr.list_devices().unwrap_or_default();
+                                }
+                                if restart_loopback {
+                                    self.switch_audio_source(ActiveAudioSource::Loopback);
+                                }
+                            });
+                        }
+                        ActiveAudioSource::External => {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(tr(
+                                        lang,
+                                        "Thiết bị đầu vào (Line-in / Soundcard):",
+                                        "Input device (Line-in / Soundcard):",
+                                    ))
+                                    .size(11.2)
+                                    .color(COL_INK_SEC),
+                                );
+                                let cur_lbl = self
+                                    .audio_devices
+                                    .iter()
+                                    .find(|d| d.kind == "input" && d.id == self.profile.audio_prefs.input_device_id)
+                                    .map(|d| d.label.clone())
+                                    .unwrap_or_else(|| tr(lang, "Mặc định", "Default").to_owned());
+
+                                let mut restart_ext = false;
+                                egui::ComboBox::from_id_salt("external_input_picker")
+                                    .width(320.0)
+                                    .selected_text(cur_lbl)
+                                    .show_ui(ui, |ui| {
+                                        if ui
+                                            .selectable_label(
+                                                self.profile.audio_prefs.input_device_id.is_empty(),
+                                                tr(lang, "Mặc định", "Default"),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.profile.audio_prefs.input_device_id.clear();
+                                            restart_ext = true;
+                                        }
+                                        for dev in self.audio_devices.iter().filter(|d| d.kind == "input") {
+                                            if ui
+                                                .selectable_label(
+                                                    self.profile.audio_prefs.input_device_id == dev.id,
+                                                    &dev.label,
+                                                )
+                                                .clicked()
+                                            {
+                                                self.profile.audio_prefs.input_device_id = dev.id.clone();
+                                                restart_ext = true;
+                                            }
+                                        }
+                                    });
+                                if seg_btn_sized(ui, [78.0, 24.0], false, tr(lang, "Làm mới", "Refresh"), "") {
+                                    self.audio_devices = self.audio_mgr.list_devices().unwrap_or_default();
+                                }
+                                if restart_ext {
+                                    self.switch_audio_source(ActiveAudioSource::External);
+                                }
+                            });
+                        }
+                        ActiveAudioSource::Mixset => {
+                            let ms = self.mixset_player.status();
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let pick_lbl = if ms.loaded {
+                                    tr(lang, "Đổi file nhạc…", "Change audio…")
+                                } else {
+                                    tr(lang, "Chọn file nhạc…", "Choose audio…")
+                                };
+                                if seg_btn_sized(ui, [118.0, 25.0], false, pick_lbl, "") {
+                                    if let Some(path) = rfd::FileDialog::new()
+                                        .add_filter("Audio Mixset", &["mp3", "wav", "flac", "ogg", "m4a", "aac"])
+                                        .pick_file()
+                                    {
+                                        if let Err(e) = self.mixset_player.load_file(&path) {
+                                            self.audio_status_note = e;
+                                        }
+                                    }
+                                }
+                                if ms.loaded {
+                                    ui.label(egui::RichText::new(&ms.file_name).size(11.0).strong().color(COL_INK));
+                                    let play_lbl = if ms.playing {
+                                        tr(lang, "Tạm dừng", "Pause")
+                                    } else {
+                                        tr(lang, "Phát", "Play")
+                                    };
+                                    if seg_btn_sized(ui, [78.0, 25.0], ms.playing, play_lbl, "") {
+                                        self.mixset_player.toggle_play();
+                                    }
+                                    let mut pos_s = ms.current_secs;
+                                    let dur_s = ms.duration_secs.max(0.1);
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{} / {}",
+                                            fmt_mm_ss(pos_s),
+                                            fmt_mm_ss(dur_s)
+                                        ))
+                                        .size(11.0)
+                                        .monospace(),
+                                    );
+                                    if ui
+                                        .add(egui::Slider::new(&mut pos_s, 0.0..=dur_s).show_value(false))
+                                        .changed()
+                                    {
+                                        self.mixset_player.seek_secs(pos_s);
+                                    }
+                                    let mut vol = ms.volume;
+                                    ui.label(egui::RichText::new(tr(lang, "Loa:", "Vol:")).size(11.0));
+                                    if ui.add(egui::Slider::new(&mut vol, 0.0..=1.0).show_value(false)).changed() {
+                                        self.mixset_player.set_volume(vol);
+                                    }
+                                } else {
+                                    ui.label(
+                                        egui::RichText::new(tr(
+                                            lang,
+                                            "Hỗ trợ MP3, WAV, FLAC, OGG, M4A/AAC giải mã trực tiếp bằng Rust",
+                                            "Supports MP3, WAV, FLAC, OGG, M4A/AAC decoded natively in Rust",
+                                        ))
+                                        .size(11.0)
+                                        .color(COL_INK_MUTED),
+                                    );
+                                }
+                            });
+                        }
+                    }
+                });
+            });
+        });
+
+        // 2. Row: Interface Language & SafeStrobe Protection
+        ui.columns(2, |cols| {
+            glass_card(&mut cols[0], |ui| {
+                egui::Sides::new().show(
+                    ui,
+                    |ui| {
+                        ui.label(
+                            egui::RichText::new(tr(lang, "Ngôn ngữ giao diện", "Interface language"))
+                                .size(12.2)
+                                .strong()
+                                .color(egui::Color32::WHITE),
+                        );
+                    },
+                    |ui| {
+                        well_tray(ui, |ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            if seg_btn(ui, self.profile.ui_lang == UiLang::En, "English", "") {
+                                self.profile.ui_lang = UiLang::En;
+                            }
+                            if seg_btn(ui, self.profile.ui_lang == UiLang::Vi, "Tiếng Việt", "") {
+                                self.profile.ui_lang = UiLang::Vi;
+                            }
+                        });
+                    },
+                );
+            });
+
+            glass_card(&mut cols[1], |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            egui::RichText::new(tr(lang, "SafeStrobe an toàn mắt", "SafeStrobe protection"))
+                                .size(12.2)
+                                .strong()
+                                .color(egui::Color32::WHITE),
+                        );
+                        ui.label(
+                            egui::RichText::new(if self.profile.stage.safe_strobe {
+                                tr(lang, "Giới hạn ≤ 3 Hz bảo vệ quang nhạy", "Capped at ≤ 3 Hz for photosensitive safety")
+                            } else {
+                                tr(lang, "Tối đa 10 Hz khi cao trào", "Up to 10 Hz during peak drops")
+                            })
+                            .size(10.5)
+                            .color(COL_INK_MUTED),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        pro_switch(ui, &mut self.profile.stage.safe_strobe, "", "");
+                    });
+                });
+            });
+        });
+
+        // 3. Row: iGPU Mode & Adaptive Quality
+        ui.columns(2, |cols| {
+            glass_card(&mut cols[0], |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            egui::RichText::new(tr(lang, "Chế độ iGPU", "iGPU mode"))
+                                .size(12.2)
+                                .strong()
+                                .color(egui::Color32::WHITE),
+                        );
+                        ui.label(
+                            egui::RichText::new(tr(
+                                lang,
+                                "Hạ FBO nền giữ vững 60 FPS · Chữ & Logo luôn nét HD",
+                                "Lowers background FBO for locked 60 FPS · Text stays HD",
+                            ))
+                            .size(10.5)
+                            .color(COL_INK_MUTED),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if pro_switch(ui, &mut self.profile.stage.adaptive.igpu_mode, "", "")
+                            && self.profile.stage.adaptive.igpu_mode
+                        {
+                            self.profile.stage.adaptive.render_scale = 0.70;
+                        }
+                    });
+                });
+            });
+
+            glass_card(&mut cols[1], |ui| {
+                egui::Sides::new().show(
+                    ui,
+                    |ui| {
+                        ui.label(
+                            egui::RichText::new(tr(lang, "Chất lượng thích ứng", "Adaptive quality"))
+                                .size(12.2)
+                                .strong()
+                                .color(egui::Color32::WHITE),
+                        );
+                    },
+                    |ui| {
+                        well_tray(ui, |ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            for (id, vi, en) in [
+                                ("manual", "Thủ công", "Manual"),
+                                ("suggest", "Gợi ý", "Suggest"),
+                                ("auto", "Tự động", "Auto"),
+                            ] {
+                                if seg_btn(ui, self.profile.stage.adaptive.mode == id, tr(lang, vi, en), "") {
+                                    self.profile.stage.adaptive.mode = id.to_owned();
+                                }
+                            }
+                        });
+                    },
+                );
+            });
+        });
+
+        // 4. Row: Background Render Scale & Target FPS + Reset Defaults
+        ui.columns(2, |cols| {
+            glass_card(&mut cols[0], |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.label(
+                    egui::RichText::new(tr(lang, "Độ phân giải nền (Chữ HD)", "Background scale (HD text)"))
+                        .size(12.0)
+                        .strong()
+                        .color(egui::Color32::WHITE),
+                );
+                let w3 = (ui.available_width() - 12.0) / 3.0;
+                ui.horizontal(|ui| {
+                    for (sc, lbl) in [(1.0_f32, "100%"), (0.85, "85%"), (0.70, "70%")] {
+                        let sel = (self.profile.stage.adaptive.render_scale - sc).abs() < 0.04;
+                        if seg_btn_sized(ui, [w3, 26.0], sel, lbl, "") {
+                            self.profile.stage.adaptive.render_scale = sc;
+                            self.profile.stage.adaptive.mode = "manual".to_owned();
+                        }
+                    }
+                });
+            });
+
+            glass_card(&mut cols[1], |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(tr(lang, "Khung hình mục tiêu", "Target FPS"))
+                            .size(12.0)
+                            .strong()
+                            .color(egui::Color32::WHITE),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if seg_btn_sized(
+                            ui,
+                            [132.0, 22.0],
+                            false,
+                            tr(lang, "Khôi phục mặc định", "Reset defaults"),
+                            "",
+                        ) {
+                            let keep_lang = self.profile.ui_lang;
+                            self.profile = KaguraDiskProfile {
+                                ui_lang: keep_lang,
+                                overlay_presets: starter_overlay_presets(),
+                                scene_presets: starter_scene_presets(),
+                                ..KaguraDiskProfile::default()
+                            };
+                            self.live_brand = self.profile.saved_overlay_brand.clone();
+                            self.selected_transition_idx = 0;
+                            self.selected_post_fx_idx = 0;
+                            self.selected_drop_idx = 0;
+                            self.select_mood(4, false, now);
+                            let _ = self.store.save_if_changed(&self.profile);
+                        }
+                    });
+                });
+                let w2 = (ui.available_width() - 6.0) * 0.5;
+                ui.horizontal(|ui| {
+                    for (fps_v, lbl) in [(60_u32, "60 FPS"), (30, "30 FPS")] {
+                        if seg_btn_sized(ui, [w2, 26.0], self.profile.stage.adaptive.target_fps == fps_v, lbl, "") {
+                            self.profile.stage.adaptive.target_fps = fps_v;
+                        }
+                    }
+                });
+            });
+        });
+    }
+
+    fn render_about_modal(&mut self, ctx: &egui::Context) {
+        if !self.about_open {
+            return;
+        }
+        let lang = self.lang();
+        let mut open = self.about_open;
+        egui::Window::new(tr(
+            lang,
+            "Giới thiệu KAGURA VJ v3.0 · 100% Pure Rust GPU",
+            "About KAGURA VJ v3.0 · 100% Pure Rust GPU",
+        ))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .default_width(680.0)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.horizontal(|ui| {
+                paint_app_logo_badge(ui, Some(&self.app_logo_texture), 36.0);
+                ui.vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new("KAGURA VJ Native v3.0.0 · Obsidian Broadcast Studio")
+                            .size(13.0)
+                            .strong()
+                            .color(egui::Color32::WHITE),
+                    );
+                    ui.label(
+                        egui::RichText::new("© 2026 Trần Bình · Được tạo bởi Trần Bình (MIT License).")
+                            .size(11.2)
+                            .color(COL_ACCENT),
+                    );
+                });
+            });
+            well_tray(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for t in AboutTab::ALL {
+                        if seg_btn(ui, self.about_tab == t, t.label(lang), "") {
+                            self.about_tab = t;
+                        }
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            match self.about_tab {
+                AboutTab::Overview => {
+                    ui.label(tr(
+                        lang,
+                        "KAGURA VJ v3.0 là hệ thống trình diễn thị giác thời gian thực 100% Native Rust + wgpu (DirectX 12 / Vulkan / Metal, 0% WebView2) dành cho DJ, lễ hội âm nhạc và màn hình LED sân khấu.",
+                        "KAGURA VJ v3.0 is a 100% Native Rust + wgpu (DirectX 12 / Vulkan / Metal, 0% WebView2) real-time visual performance engine built for DJs, festivals, and LED stage walls.",
+                    ));
+                    ui.separator();
+                    ui.label("• 268 Shader Native GPU độc bản (238 cảnh gốc + 30 World-Tour Master) · 27 Bảng màu.");
+                    ui.label("• Dual-FBO Rgba16Float HDR: 103 kiểu Chuyển cảnh · 109 chế độ Post-FX · 54 kiểu Bùng nổ Drop.");
+                    ui.label("• 106 hiệu ứng Chữ & Logo thuần khiết (Painter's Order chống chìm chữ 100%, SVG/PNG + Logo mẫu).");
+                    ui.label("• 20 Pad Crowd Hype (lưới bàn phím 4×5: Q–T · Y–P · A–G · H–;) & Trình phát Mixset Native Rust.");
+                }
+                AboutTab::AiSystem => {
+                    ui.label(egui::RichText::new("1. Embedded Neural AI (0 MB VRAM · < 0.05 ms · Offline 100%)").strong());
+                    ui.label(tr(
+                        lang,
+                        "Mạng nơ-ron MLP nhúng trực tiếp trong tệp .exe, tự phối cảnh ở Cao trào & Drop và khóa cứng thanh kéo thủ công.",
+                        "Built-in neural MLP compiled directly into the Rust binary, switching on Chorus & Drop while locking sliders.",
+                    ));
+                    ui.label(egui::RichText::new("2. Acoustic 10Hz Director & 3. Local Ollama LLM (127.0.0.1:11434)").strong());
+                    ui.label(tr(
+                        lang,
+                        "Tách dải Drum & Bass (20–185 Hz, 0% rò rỉ giọng hát) qua phổ 64 băng After Effects & bộ lọc Cytomic SVF.",
+                        "Isolates Drum & Bass (20–185 Hz, 0% vocal bleed) via 64-band After Effects spectrum & Cytomic SVF filters.",
+                    ));
+                }
+                AboutTab::Shortcuts => {
+                    for (k, desc) in [
+                        ("F11 / Double-Click Stage", tr(lang, "Bật / tắt toàn màn hình không viền cho cửa sổ Stage", "Toggle borderless fullscreen on Stage window")),
+                        ("Space", tr(lang, "Ẩn / hiện nhanh Chữ & Logo chính", "Toggle Main Text / Logo overlay")),
+                        ("B / Shift+B", tr(lang, "Tắt hình sân khấu tức thì / Mờ dần mượt", "Instant Blackout / Smooth Fade Blackout")),
+                        ("1 – 6", tr(lang, "Chuyển nhanh 6 Mood sân khấu", "Switch 6 Stage Moods")),
+                        ("Q–T · Y–P · A–G · H–;", tr(lang, "Kích hoạt ma trận 20 Pad Crowd Hype", "Trigger 20 Crowd Hype performance pads")),
+                        ("P / X / \\ / [ ]", tr(lang, "Đổi Bảng màu (P) · Post-FX (X) · FX Chữ (\\) · Preset Chữ ([ ])", "Cycle Palette (P) · Post-FX (X) · Text FX (\\) · Preset ([ ])")),
+                        ("Alt + 1..5", tr(lang, "Chuyển nhanh 5 Tab điều khiển", "Switch between the 5 Control Tabs")),
+                    ] {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(format!("{k:<24}")).monospace().color(COL_ACCENT));
+                            ui.label(desc);
+                        });
+                    }
+                }
+                AboutTab::Legal => {
+                    ui.label(
+                        egui::RichText::new(tr(
+                            lang,
+                            "1. Cảnh báo nhạy cảm ánh sáng (Photosensitivity / Strobe): Luôn bật SafeStrobe (≤ 3 Hz) khi trình chiếu công cộng.",
+                            "1. Photosensitivity Warning: Keep SafeStrobe (≤ 3 Hz) enabled at public venues.",
+                        ))
+                        .color(COL_INK),
+                    );
+                    ui.label(tr(
+                        lang,
+                        "2. Miễn trừ vận hành (AS-IS): Luôn kiểm tra kỹ thuật (Sound/Visual Check) trước giờ biểu diễn.",
+                        "2. AS-IS Disclaimer: Always run a full Sound/Visual Check prior to live events.",
+                    ));
+                    ui.label(tr(
+                        lang,
+                        "3. Quyền riêng tư Offline-First: KAGURA VJ xử lý 100% âm thanh, đồ họa & AI cục bộ trên máy của bạn.",
+                        "3. Offline-First Privacy: 100% of audio, GPU visuals, and AI run locally with zero telemetry.",
+                    ));
+                }
+            }
+            ui.add_space(6.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if seg_btn_sized(ui, [130.0, 26.0], true, tr(lang, "Đã hiểu · Đóng", "Understood · Close"), "") {
+                    self.about_open = false;
+                }
+            });
+        });
+        if !open {
+            self.about_open = false;
+        }
+    }
+
+    fn drive_optional_audit_screenshots(&mut self, ctx: &egui::Context) {
+        let Some(out_dir) = self.audit_capture_dir.clone() else {
+            return;
+        };
+        let steps: &[(UiLang, ControlTab, bool, bool, &str)] = &[
+            (UiLang::Vi, ControlTab::Scenes, false, false, "vi_tab1_scenes.png"),
+            (UiLang::Vi, ControlTab::Overlay, false, false, "vi_tab2_overlay.png"),
+            (UiLang::Vi, ControlTab::Hype, false, false, "vi_tab3_hype.png"),
+            (UiLang::Vi, ControlTab::AiMotion, false, false, "vi_tab4_ai_motion.png"),
+            (UiLang::Vi, ControlTab::System, false, false, "vi_tab5_system.png"),
+            (UiLang::En, ControlTab::Scenes, false, false, "en_tab1_scenes.png"),
+            (UiLang::Vi, ControlTab::Scenes, true, false, "vi_about_modal.png"),
+            (UiLang::Vi, ControlTab::Scenes, false, true, "vi_stage_pure_type.png"),
+        ];
+
+        // Check if a screenshot event arrived for the current step
+        let mut captured_img: Option<Arc<egui::ColorImage>> = None;
+        ctx.input(|i| {
+            for ev in &i.events {
+                if let egui::Event::Screenshot { image, .. } = ev {
+                    captured_img = Some(Arc::clone(image));
+                }
+            }
+        });
+
+        if let Some(cimg) = captured_img {
+            if let Some((_, _, _, _, filename)) = steps.get(self.audit_step) {
+                let _ = std::fs::create_dir_all(&out_dir);
+                let w = cimg.width() as u32;
+                let h = cimg.height() as u32;
+                let mut raw_rgba = Vec::with_capacity((w * h * 4) as usize);
+                for px in &cimg.pixels {
+                    raw_rgba.extend_from_slice(&px.to_array());
+                }
+                if let Some(buf) = image::RgbaImage::from_raw(w, h, raw_rgba) {
+                    let _ = buf.save(out_dir.join(filename));
+                }
+            }
+            self.audit_step += 1;
+            self.audit_frames_in_step = 0;
+            if self.audit_step >= steps.len() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                return;
+            }
+        }
+
+        if let Some((lang, tab, about, pure_stage, _)) = steps.get(self.audit_step) {
+            if self.audit_frames_in_step == 0 {
+                if self.audit_step == 0 && self.audio_source != ActiveAudioSource::Demo {
+                    self.switch_audio_source(ActiveAudioSource::Demo);
+                }
+                self.profile.ui_lang = *lang;
+                self.active_tab = *tab;
+                self.about_open = *about;
+                self.audit_pure_stage_only = *pure_stage;
+                if *pure_stage {
+                    // Showcase pure floating typography over a bright vivid Cyberpunk shader (`cyberpunk_02`)
+                    if let Some(s_idx) = self.catalog.shaders.iter().position(|s| s.id == "cyberpunk_02") {
+                        self.selected_shader_idx = s_idx;
+                    }
+                    if let Some(fx_idx) = self.text_fx_catalog.iter().position(|f| f.id == "glitch_rgb") {
+                        self.selected_text_fx_idx = fx_idx;
+                    }
+                }
+            }
+            self.audit_frames_in_step += 1;
+            if self.audit_frames_in_step == 14 {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+            }
+        }
+    }
+}
+
+impl eframe::App for KaguraNativeApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        egui::Rgba::from(COL_BG).to_array()
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let now = Instant::now();
+        let raw_dt = now.duration_since(self.last_frame).as_secs_f32();
+        let dt = raw_dt.clamp(0.001, 0.1);
+        self.last_frame = now;
+        // Ignore artificial 180ms PNG-save stall right after an automated `--capture-5tabs` screenshot
+        if !(self.audit_capture_dir.is_some() && raw_dt > 0.05) {
+            let inst_fps = (1.0 / dt).clamp(1.0, 240.0);
+            self.fps_smooth += (inst_fps - self.fps_smooth) * 0.14;
+        }
+
+        let dsp = self.dsp_sink.lock().clone();
+        self.update_envelopes_and_choreography(&dsp, dt, now);
+        self.handle_global_hotkeys(ctx, now);
+
+        // Unique frame token so Dual-FBO renders ONCE per frame across both Control Preview & Stage Output!
+        let frame_id = next_gpu_frame_id();
+
+        if self.audit_pure_stage_only {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
+                .show(ctx, |ui| {
+                    let rect = ui.max_rect();
+                    self.paint_complete_stage_surface(ui, rect, &dsp, frame_id, [1920, 1080], now);
+                });
+            self.drive_optional_audit_screenshots(ctx);
+            ctx.request_repaint();
+            return;
+        }
+
+        self.render_top_header(ctx, &dsp);
+        self.render_footer(ctx);
+        self.render_left_dock(ctx, &dsp, frame_id, now);
+
+        // Right Workspace: 5 Zero-Scroll Tabs
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(COL_BG).inner_margin(egui::Margin {
+                left: 4,
+                right: 10,
+                top: 2,
+                bottom: 4,
+            }))
+            .show(ctx, |ui| match self.active_tab {
+                ControlTab::Scenes => self.render_tab_scenes(ui, now),
+                ControlTab::Overlay => self.render_tab_overlay(ctx, ui, now),
+                ControlTab::Hype => self.render_tab_hype(ui, now),
+                ControlTab::AiMotion => self.render_tab_ai_motion(ui, &dsp, now),
+                ControlTab::System => self.render_tab_system(ui, now),
+            });
+
+        self.render_about_modal(ctx);
+        self.drive_optional_audit_screenshots(ctx);
+
+        // Independent Multi-Monitor Stage Output Window (Zero WebView2, Zero Watermark, True Win32 F11 Borderless Fullscreen!)
+        if self.stage_open {
+            let vp_id = egui::ViewportId::from_hash_of("kagura_native_stage_viewport");
+            let builder = egui::ViewportBuilder::default()
+                .with_title("KAGURA VJ — Stage Output (F11: Toàn màn hình · Nhấp đúp · Esc)")
+                .with_inner_size([1280.0, 720.0])
+                .with_icon((*self.window_icon).clone());
+
+            ctx.show_viewport_immediate(vp_id, builder, |vctx, _class| {
+                if vctx.input(|i| i.viewport().close_requested()) {
+                    self.close_stage_window();
+                    return;
+                }
+                if vctx.input(|i| i.key_pressed(egui::Key::F11)) {
+                    self.stage_fullscreen = !self.stage_fullscreen;
+                    self.stage_fs_sync_frames = 5;
+                }
+                if vctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    if self.stage_fullscreen {
+                        self.stage_fullscreen = false;
+                        self.stage_fs_sync_frames = 5;
+                    } else {
+                        self.close_stage_window();
+                        return;
+                    }
+                }
+                if vctx.input(|i| i.key_pressed(egui::Key::B)) {
+                    self.blackout_fade_mode = false;
+                    self.blackout = !self.blackout;
+                }
+                if vctx.input(|i| i.key_pressed(egui::Key::Space)) {
+                    self.profile.stage.overlay_enabled = !self.profile.stage.overlay_enabled;
+                }
+
+                // Synchronize OS Borderless Fullscreen reliably across both Control F11/Button & Stage F11/Double-Click!
+                let os_fs = vctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                if self.stage_fs_sync_frames > 0 || self.stage_applied_fullscreen != Some(self.stage_fullscreen) {
+                    if self.stage_fullscreen {
+                        // Allow frame 0 of a brand-new Stage HWND to complete Win32 creation, then enter Borderless Fullscreen on frame 1..4!
+                        if !(self.stage_applied_fullscreen.is_none() && self.stage_fs_sync_frames >= 5) {
+                            vctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+                            vctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                            self.stage_applied_fullscreen = Some(true);
+                        }
+                    } else {
+                        vctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                        vctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
+                        self.stage_applied_fullscreen = Some(false);
+                    }
+                    self.stage_fs_sync_frames = self.stage_fs_sync_frames.saturating_sub(1);
+                } else if os_fs != self.stage_fullscreen {
+                    self.stage_fullscreen = os_fs;
+                    self.stage_applied_fullscreen = Some(os_fs);
+                }
+
+                // Hide mouse cursor automatically on LED wall when Stage is borderless fullscreen!
+                vctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(!self.stage_fullscreen));
+
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
+                    .show(vctx, |ui| {
+                        let rect = ui.max_rect();
+                        let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+                        if resp.double_clicked() {
+                            self.stage_fullscreen = !self.stage_fullscreen;
+                            self.stage_fs_sync_frames = 5;
+                        } else if resp.drag_started() && !self.stage_fullscreen {
+                            vctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                        }
+                        let ppp = vctx.pixels_per_point().max(1.0);
+                        let px_w = ((rect.width() * ppp).round() as u32).clamp(1280, 3840);
+                        let px_h = ((rect.height() * ppp).round() as u32).clamp(720, 2160);
+                        self.last_stage_px_size = [px_w, px_h];
+                        self.paint_complete_stage_surface(ui, rect, &dsp, frame_id, [px_w, px_h], now);
+                    });
+                vctx.request_repaint();
+            });
+        }
+
+        if self.profile.stage.adaptive.target_fps == 30 {
+            ctx.request_repaint_after(Duration::from_millis(33));
+        } else {
+            ctx.request_repaint();
+        }
+    }
+}
+
+fn non_empty_opt(s: &str) -> Option<String> {
+    if s.trim().is_empty() {
+        None
+    } else {
+        Some(s.to_owned())
+    }
+}
+
+fn mood_default_bounce(mood_id: &str) -> f32 {
+    match mood_id {
+        "zen" => 0.25,
+        "retro" => 0.45,
+        "euphoric" => 0.70,
+        "cyberpunk" => 0.85,
+        "dark" => 1.10,
+        "action" => 1.35,
+        _ => 0.75,
+    }
+}
+
+fn fmt_mm_ss(secs: f32) -> String {
+    let total = secs.max(0.0).floor() as u32;
+    format!("{}:{:02}", total / 60, total % 60)
+}
+
+const fn platform_audio_backend_label() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "WASAPI"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "CoreAudio"
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        "ALSA / PipeWire"
+    }
+    #[cfg(not(any(target_os = "windows", unix)))]
+    {
+        "Native Audio"
+    }
+}
+
+fn install_vietnamese_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    #[cfg(target_os = "windows")]
+    let sans_candidates: &[&str] = &[
+        "C:\\Windows\\Fonts\\segoeui.ttf",
+        "C:\\Windows\\Fonts\\arial.ttf",
+        "C:\\Windows\\Fonts\\tahoma.ttf",
+    ];
+    #[cfg(target_os = "macos")]
+    let sans_candidates: &[&str] = &[
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/Library/Fonts/Arial.ttf",
+        "/System/Library/Fonts/SFNS.ttf",
+        "/System/Library/Fonts/Helvetica.ttc",
+    ];
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let sans_candidates: &[&str] = &[
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    ];
+
+    for path in sans_candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts
+                .font_data
+                .insert("vn_sans".to_owned(), Arc::new(egui::FontData::from_owned(bytes)));
+            if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+                fam.insert(0, "vn_sans".to_owned());
+            }
+            break;
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    let mono_candidates: &[&str] = &["C:\\Windows\\Fonts\\consola.ttf"];
+    #[cfg(target_os = "macos")]
+    let mono_candidates: &[&str] = &[
+        "/System/Library/Fonts/Menlo.ttc",
+        "/System/Library/Fonts/Supplemental/Courier New.ttf",
+        "/System/Library/Fonts/SFNSMono.ttf",
+    ];
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mono_candidates: &[&str] = &[
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+    ];
+
+    for path in mono_candidates {
+        if let Ok(mono_bytes) = std::fs::read(path) {
+            fonts
+                .font_data
+                .insert("vn_mono".to_owned(), Arc::new(egui::FontData::from_owned(mono_bytes)));
+            if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+                fam.insert(0, "vn_mono".to_owned());
+            }
+            break;
+        }
+    }
+    ctx.set_fonts(fonts);
+}
+
+fn parse_audit_capture_dir() -> Option<PathBuf> {
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        if a == "--capture-5tabs" {
+            return args.next().map(PathBuf::from);
+        }
+    }
+    None
+}
+
+fn install_crash_log_hook() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let log_path: PathBuf = std::env::temp_dir().join("kagura-vj-native-crash.log");
+        let _ = std::fs::write(&log_path, format!("KAGURA VJ Native Panic:\n{info}\n"));
+        prev(info);
+    }));
+}
+
+fn main() -> eframe::Result<()> {
+    install_crash_log_hook();
+    let app_icon = build_native_window_icon();
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("KAGURA VJ v3.0 — Real-Time 60 FPS DJ/VJ Visual Engine")
+            .with_inner_size([1440.0, 900.0])
+            .with_min_inner_size([1180.0, 760.0])
+            .with_icon((*app_icon).clone()),
+        renderer: eframe::Renderer::Wgpu,
+        vsync: true,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "KAGURA VJ v3.0",
+        options,
+        Box::new(|cc| Ok(Box::new(KaguraNativeApp::new(cc)))),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_repeat_deck_eliminates_shader_master_id_text_engine_and_drop_repetition() {
+        let catalog = ShaderCatalogData::load_embedded();
+        let text_fx = build_text_fx_catalog();
+        let transitions = build_transition_catalog();
+        let post_fx = build_post_fx_catalog();
+        let drops = build_drop_impact_catalog();
+        let mut deck = NonRepeatDeck::new_seeded(0xC0FF_EE42_1337_BEEF);
+
+        // 1) Mood mode (44 unique shaders in Cyberpunk = 39 original + 5 DJ masters):
+        //    44 consecutive switches must visit ALL 44 unique shaders without a single repeat!
+        let mut cur_sh = catalog.shaders.iter().position(|s| s.id == "cyberpunk_01").unwrap();
+        deck.record_shader(cur_sh, catalog.shaders[cur_sh].pipeline_key());
+        let mut seen_mood = HashSet::new();
+        seen_mood.insert(cur_sh);
+        for _ in 0..43 {
+            let next = deck.draw_shader(&catalog.shaders, "cyberpunk", 0, cur_sh);
+            assert!(
+                seen_mood.insert(next),
+                "Mood shader `{}` repeated before exhausting all 44 unique mood shaders!",
+                catalog.shaders[next].id
+            );
+            cur_sh = next;
+        }
+        assert_eq!(seen_mood.len(), 44);
+
+        // 2) All-shaders mode (268 unique GLSL shaders): 60 consecutive switches must NEVER repeat a shader
+        //    or pipeline_key!
+        let mut deck_all = NonRepeatDeck::new_seeded(0x1234_5678_9ABC_DEF0);
+        let mut cur_all = 0usize;
+        deck_all.record_shader(cur_all, catalog.shaders[cur_all].pipeline_key());
+        let mut seen_all = HashSet::new();
+        seen_all.insert(cur_all);
+        for _ in 0..60 {
+            let next = deck_all.draw_shader(&catalog.shaders, "euphoric", 1, cur_all);
+            assert!(
+                seen_all.insert(next),
+                "All-mode shader `{}` repeated prematurely!",
+                catalog.shaders[next].id
+            );
+            cur_all = next;
+        }
+
+        // 3) Text/Logo FX (106 canonical handcrafted presets across 21 TextFxKind engines):
+        //    Mood-synced switches must exhaust the entire mood pool without repeating and space distinct engines,
+        //    and All-pool switches must showcase 12 distinct TextFxKind engines in 12 consecutive draws!
+        let cp_count = text_fx.iter().filter(|f| f.mood == "cyberpunk").count();
+        let mut cur_tx = text_fx.iter().position(|f| f.mood == "cyberpunk").unwrap();
+        deck.record_text_fx(cur_tx, text_fx[cur_tx].kind);
+        let mut seen_cp_tx = HashSet::new();
+        seen_cp_tx.insert(cur_tx);
+        for step in 1..cp_count {
+            let next = deck.draw_text_fx(&text_fx, "ov_mood:cyberpunk", cur_tx, |f| f.mood == "cyberpunk");
+            assert!(
+                seen_cp_tx.insert(next),
+                "Cyberpunk Text FX `{}` repeated at step {step} before exhausting all {cp_count} mood presets!",
+                text_fx[next].id
+            );
+            cur_tx = next;
+        }
+        assert_eq!(seen_cp_tx.len(), cp_count);
+
+        let mut deck_tx_all = NonRepeatDeck::new_seeded(0xFEED_FACE_CAFE_BABE);
+        let mut cur_all_tx = 0usize;
+        deck_tx_all.record_text_fx(cur_all_tx, text_fx[cur_all_tx].kind);
+        let mut first_12_kinds = HashSet::new();
+        first_12_kinds.insert(text_fx[cur_all_tx].kind);
+        for _ in 1..12 {
+            let next = deck_tx_all.draw_text_fx(&text_fx, "ov_all", cur_all_tx, |_| true);
+            assert!(
+                first_12_kinds.insert(text_fx[next].kind),
+                "TextFxKind {:?} repeated within first 12 consecutive all-pool switches!",
+                text_fx[next].kind
+            );
+            cur_all_tx = next;
+        }
+        assert_eq!(first_12_kinds.len(), 12);
+
+        // 4) Auto Drop Impact FX (53 concrete Drop FX excluding `auto`): 25 consecutive triggers never repeat!
+        let mut seen_drops = HashSet::new();
+        for _ in 0..25 {
+            let d_idx = deck.draw_drop_impact(&drops);
+            assert_ne!(drops[d_idx].id, "auto");
+            assert!(seen_drops.insert(d_idx), "Drop impact `{}` repeated prematurely!", drops[d_idx].id);
+        }
+
+        // 5) Transitions & Post-FX never repeat back-to-back across 20 consecutive switches
+        let mut cur_tr = 0;
+        let mut cur_pfx = 0;
+        for _ in 0..20 {
+            let n_tr = deck.draw_transition(&transitions, "action", cur_tr);
+            assert_ne!(n_tr, cur_tr);
+            cur_tr = n_tr;
+
+            let n_pfx = deck.draw_post_fx(&post_fx, "pfx_all", cur_pfx, |_| true);
+            assert_ne!(n_pfx, cur_pfx);
+            cur_pfx = n_pfx;
+        }
+    }
+
+    #[test]
+    fn visual_hold_guard_blocks_subsecond_spam_and_enforces_scene_hold_secs() {
+        let mut guard = VisualHoldGuard::new();
+        let t0 = Instant::now();
+        let hold_s = 4.5_f32;
+
+        // Fresh startup allows immediate first switch
+        assert!(guard.can_auto_switch_shader(t0, hold_s, false));
+        assert!(guard.can_burst_switch_shader(t0));
+        guard.mark_shader_switch(t0);
+
+        // Simulate 10 rapid switch attempts inside 1.0 second (every 63 ms from 0.06s..0.63s):
+        // ZERO switches may pass `can_burst_switch_shader` OR `can_auto_switch_shader`!
+        let mut burst_allowed_under_650ms = 0;
+        for step in 1..=10 {
+            let t = t0 + Duration::from_millis(step * 63);
+            if guard.can_burst_switch_shader(t) {
+                burst_allowed_under_650ms += 1;
+            }
+            assert!(
+                !guard.can_auto_switch_shader(t, hold_s, false),
+                "auto switch must remain locked during hold window at {}ms",
+                step * 63
+            );
+        }
+        assert_eq!(burst_allowed_under_650ms, 0);
+
+        // Across a full 1.00s window of continuous rapid requests (every 50ms), at most 2 (initial t=0 + t=700ms) can pass!
+        let mut switches_in_one_second = 0;
+        let mut guard2 = VisualHoldGuard::new();
+        for step in 0..20 {
+            let t = t0 + Duration::from_millis(step * 50); // 0ms .. 950ms
+            if guard2.can_burst_switch_shader(t) {
+                switches_in_one_second += 1;
+                guard2.mark_shader_switch(t);
+            }
+        }
+        assert!(
+            switches_in_one_second <= 2,
+            "expected strictly bounded switches inside 1.0s, got {switches_in_one_second}"
+        );
+
+        // Auto / AI Co-Pilot stays locked at 3.9s (< 4.5s) and while transition_active == true, then unlocks at 4.6s!
+        assert!(!guard.can_auto_switch_shader(t0 + Duration::from_millis(3900), hold_s, false));
+        assert!(!guard.can_auto_switch_shader(t0 + Duration::from_millis(5000), hold_s, true));
+        assert!(guard.can_auto_switch_shader(t0 + Duration::from_millis(4600), hold_s, false));
+    }
+}

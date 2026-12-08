@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# KAGURA VJ v2.5.2 — macOS Installer (Apple Silicon & Intel)
+# KAGURA VJ v3.0.0 — macOS Native Rust + wgpu (Metal) Installer (Apple Silicon & Intel)
+# Zero WebView, Zero Node.js — 100% Pure Rust GPU Engine
 # Created by Trần Bình (© 2026 Trần Bình)
 # Usage:
 #   ./install-macos.sh --neural-only     (Edition 1: Offline Embedded Neural AI)
@@ -20,8 +21,8 @@ for arg in "$@"; do
 done
 
 echo "================================================================"
-echo "  KAGURA VJ v2.5.2 — macOS Installer (Apple Silicon / Intel)"
-echo "  Created by Trần Bình (© 2026 Trần Bình)"
+echo "  KAGURA VJ v3.0.0 — macOS Native Metal Installer (Apple Silicon / Intel)"
+echo "  100% Pure Rust + wgpu · Zero WebView · Created by Trần Bình"
 if [[ "$WITH_LOCAL_AI" -eq 1 ]]; then
   echo "  Edition: FULL LOCAL AI (Ollama + Embedded Neural AI)"
 else
@@ -32,27 +33,71 @@ echo "================================================================"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-# 1. Install prebuilt .app or build via Tauri v2 on macOS
+build_app_bundle() {
+  local bin_path="$1"
+  rm -rf "$APP_DEST"
+  mkdir -p "${APP_DEST}/Contents/MacOS" "${APP_DEST}/Contents/Resources"
+  cp -f "$bin_path" "${APP_DEST}/Contents/MacOS/kagura-vj-native"
+  chmod +x "${APP_DEST}/Contents/MacOS/kagura-vj-native"
+
+  if [[ -f "${REPO_ROOT}/native-rust/assets/kagura-icon.icns" ]]; then
+    cp -f "${REPO_ROOT}/native-rust/assets/kagura-icon.icns" "${APP_DEST}/Contents/Resources/AppIcon.icns"
+  elif [[ -f "${SCRIPT_DIR}/app/AppIcon.icns" ]]; then
+    cp -f "${SCRIPT_DIR}/app/AppIcon.icns" "${APP_DEST}/Contents/Resources/AppIcon.icns"
+  fi
+
+  cat > "${APP_DEST}/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key>
+  <string>KAGURA VJ</string>
+  <key>CFBundleDisplayName</key>
+  <string>KAGURA VJ</string>
+  <key>CFBundleIdentifier</key>
+  <string>jp.kagura.vj</string>
+  <key>CFBundleVersion</key>
+  <string>3.0.0</string>
+  <key>CFBundleShortVersionString</key>
+  <string>3.0.0</string>
+  <key>CFBundleExecutable</key>
+  <string>kagura-vj-native</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>KAGURA VJ captures live audio (CoreAudio / BlackHole / Mic) for real-time 60 FPS visual reactivity.</string>
+</dict>
+</plist>
+PLIST
+}
+
+# 1. Install prebuilt .app / binary or compile Pure Rust native-rust/ via cargo
 if [[ -d "${SCRIPT_DIR}/app/KAGURA VJ.app" ]]; then
-  echo "[1/3] Copying KAGURA VJ.app to /Applications..."
+  echo "[1/3] Installing prebuilt KAGURA VJ.app to /Applications..."
   rm -rf "$APP_DEST"
   cp -R "${SCRIPT_DIR}/app/KAGURA VJ.app" "$APP_DEST"
-elif [[ -f "${REPO_ROOT}/src-tauri/Cargo.toml" ]]; then
-  echo "[1/3] Building native macOS KAGURA VJ.app..."
-  (cd "$REPO_ROOT" && npm ci --no-audit --no-fund && npm run build && npx tauri build --bundles app)
-  BUILT_APP="$(find "${REPO_ROOT}/src-tauri/target/release/bundle/macos" -maxdepth 1 -name '*.app' | head -n 1)"
-  if [[ -z "$BUILT_APP" ]]; then
-    echo "[ERROR] Built .app bundle not found."
+elif [[ -f "${SCRIPT_DIR}/app/kagura-vj-native" ]]; then
+  echo "[1/3] Bundling prebuilt macOS Metal binary into /Applications/KAGURA VJ.app..."
+  build_app_bundle "${SCRIPT_DIR}/app/kagura-vj-native"
+elif [[ -f "${REPO_ROOT}/native-rust/Cargo.toml" ]]; then
+  if ! command -v cargo >/dev/null 2>&1; then
+    echo "[ERROR] Rust toolchain (cargo) not found. Install via: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"
     exit 1
   fi
-  rm -rf "$APP_DEST"
-  cp -R "$BUILT_APP" "$APP_DEST"
+  echo "[1/3] Building Pure Rust KAGURA VJ v3.0.0 (Metal / CoreAudio)..."
+  (cd "${REPO_ROOT}/native-rust" && cargo build --release)
+  build_app_bundle "${REPO_ROOT}/native-rust/target/release/kagura-vj-native"
 else
-  echo "[ERROR] No prebuilt KAGURA VJ.app or source repository found!"
+  echo "[ERROR] No prebuilt KAGURA VJ binary or native-rust/ source repository found!"
   exit 1
 fi
 
-# 2. Write clean default settings in ~/Library/Application Support/jp.kagura.vj
+# 2. Write clean v3.0.0 default settings in ~/Library/Application Support/jp.kagura.vj
 AI_BACKEND="embedded_neural"
 if [[ "$WITH_LOCAL_AI" -eq 1 ]]; then AI_BACKEND="ollama_local"; fi
 CFG_DIR="${HOME}/Library/Application Support/jp.kagura.vj"
@@ -60,13 +105,14 @@ mkdir -p "$CFG_DIR"
 if [[ ! -f "${CFG_DIR}/kagura-settings.json" ]]; then
   cat > "${CFG_DIR}/kagura-settings.json" <<EOF
 {
-  "version": 1,
+  "version": 3,
   "uiLang": "vi",
   "aiConfig": {
     "backend": "${AI_BACKEND}",
     "autoFallback": true,
-    "genreProfile": "auto",
-    "ollamaModel": "${OLLAMA_MODEL}"
+    "profile": "melodic",
+    "ollamaModel": "${OLLAMA_MODEL}",
+    "vramSaver": true
   }
 }
 EOF
@@ -90,8 +136,10 @@ if [[ "$WITH_LOCAL_AI" -eq 1 ]]; then
   OLLAMA_BIN="$(command -v ollama || echo "/Applications/Ollama.app/Contents/Resources/ollama")"
   "$OLLAMA_BIN" pull "$OLLAMA_MODEL"
 else
-  echo "[2/3] Embedded Neural AI is ready 100% offline!"
+  echo "[2/3] Embedded Neural AI (0 MB VRAM) is ready 100% offline!"
 fi
 
-echo "[3/3] KAGURA VJ v2.5.2 installed to ${APP_DEST}!"
+echo "[3/3] KAGURA VJ v3.0.0 installed to ${APP_DEST}!"
+echo "      Tip: For system audio loopback on macOS, install BlackHole 2ch (brew install blackhole-2ch)"
+echo "      and select BlackHole in Tab 5 -> Loopback (CoreAudio)."
 open "$APP_DEST" || true

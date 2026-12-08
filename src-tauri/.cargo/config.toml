@@ -1,3 +1,0 @@
-[build]
-# Keep target-dir on D:\AI-Rust-Hub without spaces so MinGW dlltool.exe never trips on space-containing paths.
-target-dir = "D:/AI-Rust-Hub/rust/target-kagura"

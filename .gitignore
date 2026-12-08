@@ -1,25 +1,23 @@
-# Dependencies & Build Artifacts
-node_modules/
-dist/
+# Rust Build Artifacts & Release Binaries
 target/
-src-tauri/target/
+native-rust/target/
 *.exe
 *.pdb
+*.dmg
+*.AppImage
+release-native/
 
-# Temporary Test Bundles & Orchestrator Scratch
-tests/.*.bundle.js
-tests/.*.mjs
-.agents/teamwork/
-orchestrator/
-
-# Local Runtime, Internal Agent Notes & QA Screenshots
+# Local Runtime, Internal Agent Notes & Live Boards
 kagura-settings.json
 kagura-smoke-settings.json
 graphify-out/
 .archify/
+.codegraph/
 .claude/
 .wayfinder/
 .github/
+.agents/teamwork/
+orchestrator/
 CLAUDE.md
 AGENTS.md
 GLOSSARY.md
@@ -27,7 +25,3 @@ docs/drafts/
 docs/prototypes/
 docs/research/
 docs/KAGURA-VJ-SPEC.md
-tests/shots/
-tests/*.png
-
-release-installers/

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# KAGURA VJ v2.5.2 — Linux Installer (Ubuntu/Debian/Fedora/Arch)
+# KAGURA VJ v3.0.0 — Linux Native Rust + wgpu (Vulkan) Installer (Ubuntu/Debian/Fedora/Arch)
+# Zero WebView, Zero WebKitGTK, Zero Node.js — 100% Pure Rust GPU Engine
 # Created by Trần Bình (© 2026 Trần Bình)
 # Usage:
 #   ./install-linux.sh --neural-only     (Edition 1: Offline Embedded Neural AI)
@@ -22,8 +23,8 @@ for arg in "$@"; do
 done
 
 echo "================================================================"
-echo "  KAGURA VJ v2.5.2 — Linux Installer (x86_64 / ARM64)"
-echo "  Created by Trần Bình (© 2026 Trần Bình)"
+echo "  KAGURA VJ v3.0.0 — Linux Native Vulkan Installer (x86_64 / ARM64)"
+echo "  100% Pure Rust + wgpu · Zero WebKitGTK · Created by Trần Bình"
 if [[ "$WITH_LOCAL_AI" -eq 1 ]]; then
   echo "  Edition: FULL LOCAL AI (Ollama + Embedded Neural AI)"
 else
@@ -36,49 +37,55 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 mkdir -p "$INSTALL_DIR" "$BIN_DIR" "$DESKTOP_DIR"
 
-# 1. Install or build Linux binary
-if [[ -f "${SCRIPT_DIR}/app/kagura-vj" ]]; then
-  echo "[1/4] Installing prebuilt Linux binary..."
-  cp -f "${SCRIPT_DIR}/app/kagura-vj" "${INSTALL_DIR}/kagura-vj"
-  chmod +x "${INSTALL_DIR}/kagura-vj"
-elif [[ -f "${REPO_ROOT}/src-tauri/Cargo.toml" ]]; then
-  echo "[1/4] Checking Linux Tauri v2 & Audio dependencies..."
+# 1. Install prebuilt Linux binary or build Pure Rust native-rust/ via cargo
+if [[ -f "${SCRIPT_DIR}/app/kagura-vj-native" ]]; then
+  echo "[1/4] Installing prebuilt Linux Vulkan binary..."
+  cp -f "${SCRIPT_DIR}/app/kagura-vj-native" "${INSTALL_DIR}/kagura-vj-native"
+  chmod +x "${INSTALL_DIR}/kagura-vj-native"
+elif [[ -f "${REPO_ROOT}/native-rust/Cargo.toml" ]]; then
+  echo "[1/4] Checking Linux Native GPU & Audio dependencies (Zero WebKitGTK required)..."
   if command -v apt-get >/dev/null 2>&1; then
-    echo "      (Ubuntu/Debian detected — ensure libwebkit2gtk-4.1-dev libasound2-dev libgtk-3-dev libssl-dev are installed)"
+    echo "      (Ubuntu/Debian: ensure libasound2-dev libgtk-3-dev libxkbcommon-dev libvulkan-dev pkg-config are installed)"
   elif command -v dnf >/dev/null 2>&1; then
-    echo "      (Fedora detected — ensure webkit2gtk4.1-devel alsa-lib-devel gtk3-devel openssl-devel are installed)"
+    echo "      (Fedora: ensure alsa-lib-devel gtk3-devel libxkbcommon-devel vulkan-loader-devel pkgconf-pkg-config are installed)"
   elif command -v pacman >/dev/null 2>&1; then
-    echo "      (Arch detected — ensure webkit2gtk-4.1 alsa-lib gtk3 openssl are installed)"
+    echo "      (Arch: ensure alsa-lib gtk3 libxkbcommon vulkan-icd-loader pkgconf are installed)"
   fi
-  echo "      Building frontend & Rust release binary..."
-  (cd "$REPO_ROOT" && npm ci --no-audit --no-fund && npm run build)
-  (cd "${REPO_ROOT}/src-tauri" && cargo build --release --features tauri/custom-protocol)
-  cp -f "${REPO_ROOT}/src-tauri/target/release/kagura-vj" "${INSTALL_DIR}/kagura-vj"
-  chmod +x "${INSTALL_DIR}/kagura-vj"
+  if ! command -v cargo >/dev/null 2>&1; then
+    echo "[ERROR] Rust toolchain (cargo) not found. Install via: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"
+    exit 1
+  fi
+  echo "      Building Pure Rust KAGURA VJ v3.0.0 release binary..."
+  (cd "${REPO_ROOT}/native-rust" && cargo build --release)
+  cp -f "${REPO_ROOT}/native-rust/target/release/kagura-vj-native" "${INSTALL_DIR}/kagura-vj-native"
+  chmod +x "${INSTALL_DIR}/kagura-vj-native"
 else
-  echo "[ERROR] No prebuilt Linux binary or source repo found!"
+  echo "[ERROR] No prebuilt Linux binary or native-rust/ source repo found!"
   exit 1
 fi
 
-# 2. Install icon & default settings
-if [[ -f "${REPO_ROOT}/src-tauri/icons/128x128.png" ]]; then
-  cp -f "${REPO_ROOT}/src-tauri/icons/128x128.png" "${INSTALL_DIR}/icon.png"
+# 2. Install icon & clean v3.0.0 default settings
+if [[ -f "${REPO_ROOT}/native-rust/assets/kagura-icon.png" ]]; then
+  cp -f "${REPO_ROOT}/native-rust/assets/kagura-icon.png" "${INSTALL_DIR}/icon.png"
+elif [[ -f "${SCRIPT_DIR}/app/icon.png" ]]; then
+  cp -f "${SCRIPT_DIR}/app/icon.png" "${INSTALL_DIR}/icon.png"
 fi
 
 AI_BACKEND="embedded_neural"
 if [[ "$WITH_LOCAL_AI" -eq 1 ]]; then AI_BACKEND="ollama_local"; fi
-CFG_DIR="${HOME}/.local/share/jp.kagura.vj"
+CFG_DIR="${XDG_DATA_HOME:-${HOME}/.local/share}/jp.kagura.vj"
 mkdir -p "$CFG_DIR"
 if [[ ! -f "${CFG_DIR}/kagura-settings.json" ]]; then
   cat > "${CFG_DIR}/kagura-settings.json" <<EOF
 {
-  "version": 1,
+  "version": 3,
   "uiLang": "vi",
   "aiConfig": {
     "backend": "${AI_BACKEND}",
     "autoFallback": true,
-    "genreProfile": "auto",
-    "ollamaModel": "${OLLAMA_MODEL}"
+    "profile": "melodic",
+    "ollamaModel": "${OLLAMA_MODEL}",
+    "vramSaver": true
   }
 }
 EOF
@@ -86,13 +93,13 @@ fi
 
 # 3. Create CLI symlink & .desktop Application Launcher
 echo "[2/4] Creating desktop entry & launcher..."
-ln -sf "${INSTALL_DIR}/kagura-vj" "${BIN_DIR}/kagura-vj"
+ln -sf "${INSTALL_DIR}/kagura-vj-native" "${BIN_DIR}/kagura-vj"
 cat > "${DESKTOP_DIR}/kagura-vj.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=KAGURA VJ
-Comment=Real-time Live VJ Engine — Created by Trần Bình
-Exec=${INSTALL_DIR}/kagura-vj
+Comment=Real-Time 60 FPS Pure Rust GPU VJ Engine — Created by Trần Bình
+Exec=${INSTALL_DIR}/kagura-vj-native
 Icon=${INSTALL_DIR}/icon.png
 Terminal=false
 Categories=AudioVideo;Audio;Video;Music;
@@ -111,7 +118,8 @@ if [[ "$WITH_LOCAL_AI" -eq 1 ]]; then
   fi
   ollama pull "$OLLAMA_MODEL"
 else
-  echo "[3/4] Embedded Neural AI is ready 100% offline!"
+  echo "[3/4] Embedded Neural AI (0 MB VRAM) is ready 100% offline!"
 fi
 
-echo "[4/4] KAGURA VJ v2.5.2 installed successfully! Run 'kagura-vj' or launch from Applications."
+echo "[4/4] KAGURA VJ v3.0.0 installed successfully! Run 'kagura-vj' or launch from Applications."
+echo "      Tip: For system audio loopback on Linux, select your PipeWire/PulseAudio monitor source in Tab 5."
