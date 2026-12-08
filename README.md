@@ -1,14 +1,14 @@
-# KAGURA VJ v3.0.0 — 100% Pure Rust GPU Visual Performance Engine
+# KAGURA VJ v3.1.0 — 100% Pure Rust GPU Visual Performance Engine
 
 **Created by Trần Bình** · *Zero WebView2 · Zero Browser Overhead · 60 FPS Native `wgpu` (DX12 / Metal / Vulkan)*
 
-![KAGURA VJ v3.0.0 Control Deck](docs/images/kagura-v3-control-scenes.png)
+![KAGURA VJ v3.1.0 Control Deck](docs/images/kagura-v3-control-scenes.png)
 
-> **KAGURA VJ v3.0.0** là phần mềm trình diễn thị giác sân khấu (DJ / VJ Live Visual Engine) viết **100% bằng Rust thuần (`eframe` + `wgpu` + `cpal` + `rustfft` + `symphonia`)**, loại bỏ hoàn toàn WebView2 / Electron / Node.js để đạt tốc độ phản hồi tức thì, chạy mượt 60 FPS kể cả trên iGPU 4 GB VRAM và tương thích đa nền tảng **Windows · macOS · Linux**.
+> **KAGURA VJ v3.1.0** là phần mềm trình diễn thị giác sân khấu (DJ / VJ Live Visual Engine) viết **100% bằng Rust thuần (`eframe` + `wgpu` + `cpal` + `rustfft` + `symphonia`)**, loại bỏ hoàn toàn WebView2 / Electron / Node.js để đạt tốc độ phản hồi tức thì, chạy mượt 60 FPS kể cả trên iGPU 4 GB VRAM và tương thích đa nền tảng **Windows · macOS · Linux**.
 
 ---
 
-## Điểm nổi bật của v3.0.0 (Pure Native Rust)
+## Điểm nổi bật của v3.1.0 (Pure Native Rust)
 
 - **Lõi Đồ Hoạ GPU `wgpu` Dual-FBO `Rgba16Float` HDR**:
   - **268 Shader GPU Độc Bản** (`238` cảnh gốc + `30` World-Tour DJ Master Shaders — đã loại bỏ 100% bản sao trùng lặp GLSL và khử triệt để lỗi đường kẻ nhiễu FMA trên DX12 bằng băm số nguyên 32-bit PCG).
@@ -28,7 +28,7 @@
 
 ---
 
-## Ảnh Thực Tế v3.0.0
+## Ảnh Thực Tế v3.1.0
 
 | Sân khấu Pure Typography (`F11`) | Cảnh Nhân Vật Anime Zen | Cảnh Nhân Vật Anime Dark |
 | :---: | :---: | :---: |
@@ -36,17 +36,17 @@
 
 ---
 
-## Tải & Cài Đặt (v3.0.0)
+## Tải & Cài Đặt (v3.1.0)
 
-Tải trực tiếp tại trang **[GitHub Releases v3.0.0](https://github.com/tranbinhdes/kagura-vj/releases/tag/v3.0.0)**:
+Tải trực tiếp tại trang **[GitHub Releases v3.1.0](https://github.com/tranbinhdes/kagura-vj/releases/tag/v3.1.0)**:
 
 | Hệ điều hành | Gói cài đặt | Mô tả |
 | :--- | :--- | :--- |
-| **Windows 10/11 (x64)** | `KAGURA-VJ-Native-v3.0.0-Portable.exe` | Bản Portable chạy ngay (`18.15 MB`, không cần cài đặt, 100% Offline) |
-| **Windows 10/11 (x64)** | `KAGURA-VJ-Native-v3.0.0-Windows-Setup.exe` | Trình cài đặt chuẩn (`6.96 MB`) + Embedded Neural AI Offline |
-| **Windows 10/11 (x64)** | `KAGURA-VJ-Native-v3.0.0-Windows-Setup-Full-Local-AI.exe` | Trình cài đặt đầy đủ kèm Local Ollama AI (`qwen2.5:3b`) |
-| **macOS (Apple Silicon / Intel)** | `KAGURA-VJ-v3.0.0-macOS-arm64.tar.gz` / `KAGURA-VJ-v3.0.0-macOS-Linux-Installers.zip` | Native Metal + CoreAudio `.app` Bundle (hỗ trợ BlackHole 2ch Loopback) |
-| **Linux (x86_64 / ARM64)** | `KAGURA-VJ-v3.0.0-Linux-x86_64.tar.gz` / `KAGURA-VJ-v3.0.0-macOS-Linux-Installers.zip` | Native Vulkan + ALSA/PipeWire (không cần WebKitGTK) |
+| **Windows 10/11 (x64)** | `KAGURA-VJ-Native-v3.1.0-Portable.exe` | Bản Portable chạy ngay (`18.15 MB`, không cần cài đặt, 100% Offline) |
+| **Windows 10/11 (x64)** | `KAGURA-VJ-Native-v3.1.0-Windows-Setup.exe` | Trình cài đặt chuẩn (`6.96 MB`) + Embedded Neural AI Offline |
+| **Windows 10/11 (x64)** | `KAGURA-VJ-Native-v3.1.0-Windows-Setup-Full-Local-AI.exe` | Trình cài đặt đầy đủ kèm Local Ollama AI (`qwen2.5:3b`) |
+| **macOS (Apple Silicon / Intel)** | `KAGURA-VJ-v3.1.0-macOS-arm64.tar.gz` / `KAGURA-VJ-v3.1.0-macOS-Linux-Installers.zip` | Native Metal + CoreAudio `.app` Bundle (hỗ trợ BlackHole 2ch Loopback) |
+| **Linux (x86_64 / ARM64)** | `KAGURA-VJ-v3.1.0-Linux-x86_64.tar.gz` / `KAGURA-VJ-v3.1.0-macOS-Linux-Installers.zip` | Native Vulkan + ALSA/PipeWire (không cần WebKitGTK) |
 
 ### Cài đặt nhanh trên macOS & Linux từ mã nguồn
 

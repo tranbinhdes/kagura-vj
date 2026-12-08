@@ -2206,7 +2206,10 @@ mod tests {
         ));
         let ai_dir = base_dir.join("ai");
         let ai_models = ai_dir.join("models");
+        #[cfg(target_os = "windows")]
         let ai_exe = ai_dir.join("ollama.exe");
+        #[cfg(not(target_os = "windows"))]
+        let ai_exe = ai_dir.join("ollama");
 
         let _ = fs::remove_dir_all(&base_dir);
         fs::create_dir_all(&ai_models).expect("create portable ai/models");

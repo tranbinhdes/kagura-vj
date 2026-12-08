@@ -1,25 +1,25 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-  KAGURA VJ Native v3.0.0 — 100% Pure Rust GPU Release & Native Windows Installer Packager
+  KAGURA VJ Native v3.1.0 - 100% Pure Rust GPU Release & Native Windows Installer Packager
   Created by Trần Bình (© 2026 Trần Bình)
 
   Produces under .\release-native\:
-    1) KAGURA-VJ-Native-v3.0.0-Portable.exe                       (Single-File Portable Native GPU .exe — 0% WebView2)
-    2) KAGURA-VJ-Native-v3.0.0-Windows-Setup.exe                  (1-Click Native Windows GUI Setup — Offline Embedded Neural AI)
-    3) KAGURA-VJ-Native-v3.0.0-Windows-Setup-Full-Local-AI.exe    (1-Click Native Windows GUI Setup — Full + Local Ollama AI)
+    1) KAGURA-VJ-Native-v3.1.0-Portable.exe                       (Single-File Portable Native GPU .exe - 0% WebView2)
+    2) KAGURA-VJ-Native-v3.1.0-Windows-Setup.exe                  (1-Click Native Windows GUI Setup - Offline Embedded Neural AI)
+    3) KAGURA-VJ-Native-v3.1.0-Windows-Setup-Full-Local-AI.exe    (1-Click Native Windows GUI Setup - Full + Local Ollama AI)
 #>
 param(
     [string]$ProjectRoot = 'D:\Antigravity Project\kagura-vj-rust',
     [string]$ReleaseBin = 'D:\AI-Rust-Hub\rust\target-kagura-native\release\kagura-vj-native.exe',
-    [string]$Version = '3.0.0'
+    [string]$Version = '3.1.0'
 )
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
 if (-not (Test-Path $ReleaseBin)) {
-    throw "Missing $ReleaseBin — run cargo build --release first."
+    throw "Missing $ReleaseBin - run cargo build --release first."
 }
 
 $RootExe       = Join-Path $ProjectRoot 'kagura-vj-native.exe'

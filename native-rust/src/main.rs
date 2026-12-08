@@ -1,4 +1,4 @@
-//! KAGURA VJ v3.0 — 100% Pure Rust GPU Visual Performance Engine (Zero WebView2, Zero Browser Overhead)
+//! KAGURA VJ v3.1.0 — 100% Pure Rust GPU Visual Performance Engine (Zero WebView2, Zero Browser Overhead)
 //!
 //! - Exact 1:1 Apple Pro-App Studio Graphite 5-Tab Zero-Scroll UX/UI (`1440×900` locked)
 //! - 268 Unique Native `wgpu` Shaders (238 Original + 30 World-Tour DJ Master Shaders — zero duplicate GLSL clones)
@@ -2128,7 +2128,7 @@ impl KaguraNativeApp {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        let ver_txt = "Kagura VJ v3.0 · Portable AI";
+                        let ver_txt = "Kagura VJ v3.1.0 · Portable AI";
                         if ui
                             .add(
                                 egui::Button::new(egui::RichText::new(ver_txt).size(10.8).color(COL_INK_MUTED))
@@ -4498,8 +4498,8 @@ impl KaguraNativeApp {
         let mut open = self.about_open;
         egui::Window::new(tr(
             lang,
-            "Giới thiệu KAGURA VJ v3.0 · 100% Pure Rust GPU",
-            "About KAGURA VJ v3.0 · 100% Pure Rust GPU",
+            "Giới thiệu KAGURA VJ v3.1.0 · 100% Pure Rust GPU",
+            "About KAGURA VJ v3.1.0 · 100% Pure Rust GPU",
         ))
         .open(&mut open)
         .collapsible(false)
@@ -4512,7 +4512,7 @@ impl KaguraNativeApp {
                 paint_app_logo_badge(ui, Some(&self.app_logo_texture), 36.0);
                 ui.vertical(|ui| {
                     ui.label(
-                        egui::RichText::new("KAGURA VJ Native v3.0.0 · Obsidian Broadcast Studio")
+                        egui::RichText::new("KAGURA VJ Native v3.1.0 · Obsidian Broadcast Studio")
                             .size(13.0)
                             .strong()
                             .color(egui::Color32::WHITE),
@@ -4538,8 +4538,8 @@ impl KaguraNativeApp {
                 AboutTab::Overview => {
                     ui.label(tr(
                         lang,
-                        "KAGURA VJ v3.0 là hệ thống trình diễn thị giác thời gian thực 100% Native Rust + wgpu (DirectX 12 / Vulkan / Metal, 0% WebView2) dành cho DJ, lễ hội âm nhạc và màn hình LED sân khấu.",
-                        "KAGURA VJ v3.0 is a 100% Native Rust + wgpu (DirectX 12 / Vulkan / Metal, 0% WebView2) real-time visual performance engine built for DJs, festivals, and LED stage walls.",
+                        "KAGURA VJ v3.1.0 là hệ thống trình diễn thị giác thời gian thực 100% Native Rust + wgpu (DirectX 12 / Vulkan / Metal, 0% WebView2) dành cho DJ, lễ hội âm nhạc và màn hình LED sân khấu.",
+                        "KAGURA VJ v3.1.0 is a 100% Native Rust + wgpu (DirectX 12 / Vulkan / Metal, 0% WebView2) real-time visual performance engine built for DJs, festivals, and LED stage walls.",
                     ));
                     ui.separator();
                     ui.label("• 268 Shader Native GPU độc bản (238 cảnh gốc + 30 World-Tour Master) · 27 Bảng màu.");
@@ -4961,7 +4961,7 @@ fn main() -> eframe::Result<()> {
     let app_icon = build_native_window_icon();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("KAGURA VJ v3.0 — Real-Time 60 FPS DJ/VJ Visual Engine")
+            .with_title("KAGURA VJ v3.1.0 — Real-Time 60 FPS DJ/VJ Visual Engine")
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([1180.0, 760.0])
             .with_icon((*app_icon).clone()),
@@ -4970,7 +4970,7 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
     eframe::run_native(
-        "KAGURA VJ v3.0",
+        "KAGURA VJ v3.1.0",
         options,
         Box::new(|cc| Ok(Box::new(KaguraNativeApp::new(cc)))),
     )
