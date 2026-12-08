@@ -26,6 +26,8 @@ use eframe::wgpu;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
+use crate::video_deck::{VideoFramePacket, VIDEO_FRAME_H, VIDEO_FRAME_W};
+
 const SHADERS_JSON: &str = include_str!("shaders_data.json");
 
 fn default_params0() -> [f32; 4] {
@@ -244,6 +246,8 @@ pub struct PostCompositeUniforms {
     pub accent_col: [f32; 4],
     /// Secondary accent color for stage atmosphere `[r, g, b, 1]`
     pub accent2_col: [f32; 4],
+    /// Video VJ composite params `[opacity (0..1), blend_mode (0..4), active_flag (0/1), reserved]`
+    pub video_params: [f32; 4],
 }
 
 impl Default for PostCompositeUniforms {
@@ -258,6 +262,7 @@ impl Default for PostCompositeUniforms {
             pfx_params: [1.0, 1.0, 1.0, 1.0],
             accent_col: [0.0, 0.85, 1.0, 1.0],
             accent2_col: [0.91, 0.36, 0.25, 1.0],
+            video_params: [0.0; 4],
         }
     }
 }
@@ -371,12 +376,14 @@ struct PostU {
     pfx_params: vec4<f32>,
     accent_col: vec4<f32>,
     accent2_col: vec4<f32>,
+    video_params: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: PostU;
 @group(0) @binding(1) var tex_a: texture_2d<f32>;
 @group(0) @binding(2) var tex_b: texture_2d<f32>;
 @group(0) @binding(3) var lin_samp: sampler;
+@group(0) @binding(4) var video_tex: texture_2d<f32>;
 
 fn hash11(n: f32) -> f32 {
     return fract(sin(n * 127.1 + 311.7) * 43758.5453);
@@ -407,7 +414,50 @@ fn hue_rotate(c: vec3<f32>, angle: f32) -> vec3<f32> {
     return max(c * cs + cross(k, c) * sn + k * dot(k, c) * (1.0 - cs), vec3<f32>(0.0));
 }
 
+fn blend_video_layer(sh_hdr: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
+    let op = clamp(u.video_params.x, 0.0, 1.0);
+    let vid_on = u.video_params.z;
+    if (vid_on < 0.5 || op <= 0.004) {
+        return sh_hdr;
+    }
+    let vid = textureSampleLevel(video_tex, lin_samp, clamp(uv, vec2<f32>(0.001), vec2<f32>(0.999)), 0.0).rgb;
+    let bmode = i32(u.video_params.y + 0.5);
+    if (bmode == 4) {
+        // Solo Video (still driven by Beat Bounce, Hue Shift & all 109 GPU Post-FX)
+        return mix(sh_hdr, vid * 1.18, clamp(op * 1.35, 0.0, 1.0));
+    }
+    if (bmode == 1) {
+        // Add Glow (Festival LED Wall additive composite)
+        return sh_hdr + vid * (op * 1.18);
+    }
+    if (bmode == 2) {
+        // Mix (Clean Alpha Crossfade)
+        return mix(sh_hdr, vid * 1.14, op);
+    }
+    if (bmode == 3) {
+        // Overlay (High-Contrast Cinema Fusion)
+        let base_c = clamp(sh_hdr, vec3<f32>(0.0), vec3<f32>(1.0));
+        let vid_c = clamp(vid * 1.15, vec3<f32>(0.0), vec3<f32>(1.0));
+        let low = 2.0 * base_c * vid_c;
+        let high = 1.0 - 2.0 * (1.0 - base_c) * (1.0 - vid_c);
+        let ov = select(high, low, base_c < vec3<f32>(0.5));
+        let excess = max(sh_hdr - vec3<f32>(1.0), vec3<f32>(0.0));
+        return mix(sh_hdr, ov + excess, op);
+    }
+    // Default (bmode == 0): Screen Blend (Dark video areas vanish so main GPU shader shines through!)
+    let s_base = clamp(sh_hdr, vec3<f32>(0.0), vec3<f32>(1.0));
+    let v_base = clamp(vid * 1.15, vec3<f32>(0.0), vec3<f32>(1.0));
+    let scr = 1.0 - (1.0 - s_base) * (1.0 - v_base);
+    let excess = max(sh_hdr - vec3<f32>(1.0), vec3<f32>(0.0));
+    return mix(sh_hdr, scr + excess, op);
+}
+
 fn sample_transition(uv: vec2<f32>) -> vec3<f32> {
+    let sh = sample_transition_raw(uv);
+    return blend_video_layer(sh, uv);
+}
+
+fn sample_transition_raw(uv: vec2<f32>) -> vec3<f32> {
     let t = clamp(u.mode_trans.w, 0.0, 1.0);
     if (t >= 0.999) {
         return textureSampleLevel(tex_a, lin_samp, uv, 0.0).rgb;
@@ -960,6 +1010,7 @@ impl OffscreenTargets {
         blit_bgl: &wgpu::BindGroupLayout,
         post_ub: &wgpu::Buffer,
         lin_sampler: &wgpu::Sampler,
+        video_view: &wgpu::TextureView,
     ) -> Self {
         let w = width.clamp(64, 3840);
         let h = height.clamp(36, 2160);
@@ -1008,6 +1059,10 @@ impl OffscreenTargets {
                     binding: 3,
                     resource: wgpu::BindingResource::Sampler(lin_sampler),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(video_view),
+                },
             ],
         });
 
@@ -1052,6 +1107,9 @@ pub struct KaguraGpuState {
     pub bind_group_a: wgpu::BindGroup,
     pub bind_group_b: wgpu::BindGroup,
     pub audio_texture: wgpu::Texture,
+    pub video_texture: wgpu::Texture,
+    video_view: wgpu::TextureView,
+    last_video_seq: u64,
 
     // Post-FX + Transition + Blit pipelines
     post_bgl: wgpu::BindGroupLayout,
@@ -1102,6 +1160,21 @@ impl KaguraGpuState {
             view_formats: &[],
         });
         let audio_view = audio_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let video_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("kagura_vj_video_tex"),
+            size: wgpu::Extent3d {
+                width: VIDEO_FRAME_W,
+                height: VIDEO_FRAME_H,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let video_view = video_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let lin_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("kagura_linear_clamp_sampler"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -1265,6 +1338,16 @@ impl KaguraGpuState {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let post_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1369,6 +1452,7 @@ impl KaguraGpuState {
             &blit_bgl,
             &post_uniform_buf,
             &lin_sampler,
+            &video_view,
         );
 
         Self {
@@ -1383,6 +1467,9 @@ impl KaguraGpuState {
             bind_group_a,
             bind_group_b,
             audio_texture,
+            video_texture,
+            video_view,
+            last_video_seq: 0,
             post_bgl,
             blit_bgl,
             post_uniform_buf,
@@ -1436,6 +1523,7 @@ impl KaguraGpuState {
                 &self.blit_bgl,
                 &self.post_uniform_buf,
                 &self.lin_sampler,
+                &self.video_view,
             );
         }
     }
@@ -1541,6 +1629,7 @@ pub struct StagePaintCallback {
     pub shader_b: Option<(Arc<ShaderEntry>, GpuUniforms)>,
     pub post: PostCompositeUniforms,
     pub audio_bytes: [u8; 128],
+    pub video_frame: Option<Arc<VideoFramePacket>>,
 }
 
 impl egui_wgpu::CallbackTrait for StagePaintCallback {
@@ -1609,6 +1698,31 @@ impl egui_wgpu::CallbackTrait for StagePaintCallback {
                 depth_or_array_layers: 1,
             },
         );
+
+        if let Some(pkt) = &self.video_frame {
+            if pkt.seq != state.last_video_seq && pkt.width == VIDEO_FRAME_W && pkt.height == VIDEO_FRAME_H {
+                state.last_video_seq = pkt.seq;
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &state.video_texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &pkt.rgba,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(VIDEO_FRAME_W * 4),
+                        rows_per_image: Some(VIDEO_FRAME_H),
+                    },
+                    wgpu::Extent3d {
+                        width: VIDEO_FRAME_W,
+                        height: VIDEO_FRAME_H,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+        }
 
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("kagura_offscreen_hdr_encoder"),

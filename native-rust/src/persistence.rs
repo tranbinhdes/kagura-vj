@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::ai_director::AiEngineConfig;
 use crate::gpu_stage::StageAtmosphereMode;
 use crate::ui_labels::UiLang;
+use crate::video_deck::VideoDeckSettings;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -234,6 +235,8 @@ pub struct PersistedStageSettings {
     pub adaptive: AdaptiveQualitySettings,
     #[serde(default = "default_shoutout")]
     pub shoutout_text: String,
+    #[serde(default)]
+    pub video_deck: VideoDeckSettings,
 }
 
 impl Default for PersistedStageSettings {
@@ -272,6 +275,7 @@ impl Default for PersistedStageSettings {
             stage_atmo_mode: StageAtmosphereMode::Auto,
             adaptive: AdaptiveQualitySettings::default(),
             shoutout_text: "SHOUTOUT TO THE CROWD!".to_owned(),
+            video_deck: VideoDeckSettings::default(),
         }
     }
 }

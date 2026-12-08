@@ -23,6 +23,7 @@ mod persistence;
 mod pro_widgets;
 mod text_logo_fx;
 mod ui_labels;
+mod video_deck;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -68,6 +69,7 @@ use crate::ui_labels::{
     arc_label, atmo_mode_label, genre_label, mood_display_name, mood_id_label, overlay_group_label,
     palette_display_name, section_label, tr, AboutTab, ControlTab, UiLang,
 };
+use crate::video_deck::{VideoBlendMode, VideoDeckManager};
 
 struct NonRepeatDeck {
     rng_state: u64,
@@ -643,6 +645,9 @@ struct KaguraNativeApp {
     hype_runtime: HypeRuntime,
     drop_override_until: Option<(Instant, usize)>, // (restore_at, saved_post_fx_idx)
 
+    // Multi-Video VJ Visual Deck (async FFmpeg pipe + smart beat/drop scene cutter)
+    video_deck: VideoDeckManager,
+
     // Non-Repeating Shuffle-Bag + Archetype History Deck & Minimum Visual Hold Guard
     deck: NonRepeatDeck,
     hold_guard: VisualHoldGuard,
@@ -827,6 +832,18 @@ impl KaguraNativeApp {
             NonRepeatDeck::push_bounded(&mut deck.recent_palettes, p_idx, 14);
         }
 
+        let mut video_deck = VideoDeckManager::new();
+        if !profile.stage.video_deck.clip_paths.is_empty() {
+            let restored: Vec<PathBuf> = profile
+                .stage
+                .video_deck
+                .clip_paths
+                .iter()
+                .map(PathBuf::from)
+                .collect();
+            video_deck.add_clips(&restored);
+        }
+
         let now = Instant::now();
         Self {
             store,
@@ -873,6 +890,7 @@ impl KaguraNativeApp {
             ai_mgr,
             ai_status,
             ai_last_decision: None,
+            video_deck,
             ai_busy: false,
             ai_waking: false,
             ai_rx,
@@ -1524,13 +1542,26 @@ impl KaguraNativeApp {
 
         // Instant Drop Climax trigger (fires Drop Flash/Post-FX overdrive, and only switches visual if hold window has cleared!)
         let drop_cd = Duration::from_secs_f32(self.profile.stage.scene_hold_secs.max(2.6));
+        let mut fired_drop = false;
         if dsp.drop_impulse > 0.72 && now.duration_since(self.ai_last_auto_trigger) > drop_cd {
             self.ai_last_auto_trigger = now;
+            fired_drop = true;
             self.trigger_drop_climax(now);
             if self.profile.ai_config.auto_co_pilot {
                 self.request_ai_scene_async(dsp, false, now);
             }
         }
+
+        // Multi-Video VJ Deck: seamless EOF advance + musical Beat/Drop auto-cutting
+        self.video_deck.tick(
+            &self.profile.stage.video_deck,
+            now,
+            fired_drop,
+            is_downbeat,
+            u64::from(self.bar_counter),
+            dsp.energy,
+            self.profile.stage.scene_hold_secs,
+        );
 
         //Adaptive Quality auto-scale if FPS drops below 48 in Auto mode
         if self.profile.stage.adaptive.mode == "auto" {
@@ -1626,6 +1657,13 @@ impl KaguraNativeApp {
         };
         let hue_rad = self.profile.stage.hue_shift.to_radians();
 
+        let vid_frame = self.video_deck.latest_frame();
+        let vid_op = self.video_deck.effective_opacity(
+            &self.profile.stage.video_deck,
+            dsp.energy,
+            self.spec_punch_env,
+            dsp.song_section,
+        );
         let post = PostCompositeUniforms {
             res_time: [target_w as f32, target_h as f32, self.audio_time, dsp.beat_phase as f32],
             mode_trans: [pfx.base_kind.to_index(), 0.0, trans_algo, trans_t],
@@ -1651,6 +1689,12 @@ impl KaguraNativeApp {
             pfx_params: pfx.params,
             accent_col: pal4[2],
             accent2_col: pal4[1],
+            video_params: [
+                vid_op,
+                self.profile.stage.video_deck.blend_mode.to_u32() as f32,
+                if vid_frame.is_some() { 1.0 } else { 0.0 },
+                0.0,
+            ],
         };
 
         let mut audio_bytes = [0u8; 128];
@@ -1670,6 +1714,7 @@ impl KaguraNativeApp {
                 shader_b: shader_b_pair,
                 post,
                 audio_bytes,
+                video_frame: vid_frame,
             },
         )
     }
@@ -1694,6 +1739,9 @@ impl KaguraNativeApp {
         let pal = self.active_palette();
         let time_s = self.start_time.elapsed().as_secs_f32();
         let pfx_kind = self.post_fx_list[self.selected_post_fx_idx].base_kind;
+
+        // Clip all vector overlays (Text/Logo + Hype FX) strictly inside the stage/preview rect!
+        let stage_painter = ui.painter().with_clip_rect(rect);
 
         // Layer 2: Crisp Brand Text / Logo Overlay (100% vector DPI-sharp even when background runs at 70% iGPU scale!)
         if self.profile.stage.overlay_enabled {
@@ -1722,12 +1770,12 @@ impl KaguraNativeApp {
                 palette: pal,
                 preset,
             };
-            paint_text_logo_overlay(ui.painter(), &params);
+            paint_text_logo_overlay(&stage_painter, &params);
         }
 
         // Layer 3: Live DJ Crowd Hype Pads (20 effects)
         paint_active_hype_effects(
-            ui.painter(),
+            &stage_painter,
             rect,
             &self.hype_runtime,
             now,
@@ -2477,13 +2525,31 @@ impl KaguraNativeApp {
                         if seg_btn(ui, self.shader_filter == 1, tr(lang, "Tất cả", "All"), "") {
                             self.shader_filter = 1;
                         }
+                        let vid_lbl = format!(
+                            "{} ({})",
+                            tr(lang, "Video VJ", "Video VJ"),
+                            self.video_deck.clips.len()
+                        );
+                        if seg_btn(ui, self.shader_filter == 2, &vid_lbl, "") {
+                            self.shader_filter = 2;
+                        }
                     });
                 });
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.shader_search)
-                        .hint_text(tr(lang, "Tìm cảnh…", "Search…"))
-                        .desired_width(120.0),
-                );
+                if self.shader_filter != 2 {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.shader_search)
+                            .hint_text(tr(lang, "Tìm cảnh…", "Search…"))
+                            .desired_width(110.0),
+                    );
+                }
+                if self.video_deck.is_playing() && self.profile.stage.video_deck.enabled {
+                    let clip_tag = self
+                        .video_deck
+                        .active_clip()
+                        .map(|c| c.name.as_str())
+                        .unwrap_or("Video");
+                    active_value_badge(ui, &format!("▶ {clip_tag}"), COL_CYAN);
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     pro_switch(
                         ui,
@@ -2508,6 +2574,178 @@ impl KaguraNativeApp {
                 });
             });
 
+            if self.shader_filter == 2 {
+                // Multi-Video VJ Deck Panel (fits exact 98px card body -> 100% Zero-Scroll!)
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    // Row 1: Add Multiple Videos, Enable, Auto-Cut, Auto-Mix, Instant Cut, Clear
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        if seg_btn_sized(
+                            ui,
+                            [104.0, 22.0],
+                            true,
+                            tr(lang, "+ Thêm Video", "+ Add Videos"),
+                            "",
+                        ) {
+                            if let Some(files) = rfd::FileDialog::new()
+                                .add_filter("Video VJ", &["mp4", "mov", "mkv", "webm", "avi", "m4v"])
+                                .pick_files()
+                            {
+                                let added = self.video_deck.add_clips(&files);
+                                if added > 0 {
+                                    self.profile.stage.video_deck.clip_paths = self.video_deck.clip_paths_strings();
+                                    self.profile.stage.video_deck.enabled = true;
+                                    self.video_deck.play_clip_cue(
+                                        self.video_deck.clips.len().saturating_sub(added),
+                                        0,
+                                        now,
+                                    );
+                                }
+                            }
+                        }
+                        pro_switch(
+                            ui,
+                            &mut self.profile.stage.video_deck.enabled,
+                            tr(lang, "Bật Video", "Video On"),
+                            "",
+                        );
+                        pro_switch(
+                            ui,
+                            &mut self.profile.stage.video_deck.auto_cut,
+                            tr(lang, "Tự cắt cảnh", "Auto-Cut"),
+                            "",
+                        );
+                        pro_switch(
+                            ui,
+                            &mut self.profile.stage.video_deck.auto_mix_with_shaders,
+                            tr(lang, "Phối nền chính", "Auto-Mix"),
+                            "",
+                        );
+                        if !self.video_deck.clips.is_empty() {
+                            if seg_btn_sized(ui, [72.0, 22.0], false, tr(lang, "Cắt ngay", "Cut Now"), "") {
+                                let seed = u64::from(self.bar_counter)
+                                    .wrapping_mul(1664525)
+                                    .wrapping_add(now.elapsed().subsec_nanos() as u64);
+                                if let Some((ci, qi)) = self.video_deck.pick_next_smart_cut(true, true, seed) {
+                                    self.profile.stage.video_deck.enabled = true;
+                                    self.video_deck.play_clip_cue(ci, qi, now);
+                                }
+                            }
+                            if seg_btn_sized(ui, [62.0, 22.0], false, tr(lang, "Xoá hết", "Clear"), "") {
+                                self.video_deck.clear_clips();
+                                self.profile.stage.video_deck.clip_paths.clear();
+                                self.profile.stage.video_deck.enabled = false;
+                            }
+                        }
+                    });
+
+                    // Row 2: 5 GPU Blend Modes + Opacity Slider
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        well_tray(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                for mode in VideoBlendMode::ALL {
+                                    if seg_btn(
+                                        ui,
+                                        self.profile.stage.video_deck.blend_mode == mode,
+                                        mode.label(lang.is_en()),
+                                        "",
+                                    ) {
+                                        self.profile.stage.video_deck.blend_mode = mode;
+                                    }
+                                }
+                            });
+                        });
+                        ui.label(
+                            egui::RichText::new(tr(lang, "Độ hòa:", "Mix:"))
+                                .size(10.8)
+                                .color(COL_INK_SEC),
+                        );
+                        let mut op_pct = self.profile.stage.video_deck.opacity * 100.0;
+                        let sl = ui.add(
+                            egui::Slider::new(&mut op_pct, 10.0..=100.0)
+                                .show_value(true)
+                                .suffix("%")
+                                .max_decimals(0),
+                        );
+                        if sl.double_clicked() {
+                            op_pct = 72.0;
+                        }
+                        self.profile.stage.video_deck.opacity = (op_pct / 100.0).clamp(0.1, 1.0);
+                    });
+
+                    // Row 3: Multi-Video Playlist & Cue Strip (or FFmpeg / empty hint)
+                    if !self.video_deck.is_ffmpeg_available() {
+                        ui.label(
+                            egui::RichText::new(tr(
+                                lang,
+                                "⚠ Cần FFmpeg để phát Video VJ (tự tìm trong PATH hoặc D:\\AI-Rust-Hub\\tools\\ffmpeg\\bin).",
+                                "⚠ FFmpeg required for Video VJ playback (auto-detected in PATH or portable bin/).",
+                            ))
+                            .size(10.8)
+                            .color(COL_DANGER_BRIGHT),
+                        );
+                    } else if self.video_deck.clips.is_empty() {
+                        ui.label(
+                            egui::RichText::new(tr(
+                                lang,
+                                "Bấm \"+ Thêm Video\" để chọn 1 hoặc nhiều file MP4/MOV/MKV/WEBM — tự động cắt cảnh theo nhịp/Drop và hòa trộn cùng shader chính.",
+                                "Click \"+ Add Videos\" to load 1 or multiple MP4/MOV/MKV/WEBM clips — auto-cuts on beats/Drops and blends with main shaders.",
+                            ))
+                            .size(10.8)
+                            .color(COL_INK_MUTED),
+                        );
+                    } else {
+                        let mut jump_clip = None;
+                        let mut remove_clip = None;
+                        egui::ScrollArea::horizontal()
+                            .id_salt("tab1_video_playlist_scroll")
+                            .max_height(42.0)
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    for (idx, clip) in self.video_deck.clips.iter().enumerate() {
+                                        let is_cur = self.video_deck.active_clip_idx == idx && self.video_deck.is_playing();
+                                        let cue_info = if is_cur {
+                                            format!(
+                                                "{} · {}/{} ({:.0}s)",
+                                                clip.name,
+                                                self.video_deck.active_cue_idx + 1,
+                                                clip.cue_points.len().max(1),
+                                                clip.duration_secs
+                                            )
+                                        } else {
+                                            format!("{} ({:.0}s)", clip.name, clip.duration_secs)
+                                        };
+                                        if dot_item_tile(
+                                            ui,
+                                            [162.0, 24.0],
+                                            is_cur,
+                                            COL_CYAN,
+                                            &cue_info,
+                                            &clip.path.to_string_lossy(),
+                                        ) {
+                                            jump_clip = Some(idx);
+                                        }
+                                        if seg_btn_sized(ui, [22.0, 24.0], false, "×", "") {
+                                            remove_clip = Some(idx);
+                                        }
+                                    }
+                                });
+                            });
+                        if let Some(ci) = jump_clip {
+                            self.profile.stage.video_deck.enabled = true;
+                            self.video_deck.play_clip_cue(ci, 0, now);
+                        }
+                        if let Some(ri) = remove_clip {
+                            self.video_deck.remove_clip(ri);
+                            self.profile.stage.video_deck.clip_paths = self.video_deck.clip_paths_strings();
+                        }
+                    }
+                });
+            } else {
             let cols = 4usize;
             let col_w = (ui.available_width() - 18.0) / cols as f32;
             let mut pick_shader = None;
@@ -2536,6 +2774,7 @@ impl KaguraNativeApp {
                     self.profile.active_scene_preset_id = None;
                     self.switch_shader_with_transition(s_idx, now);
                 }
+            }
             }
         });
 
