@@ -10,16 +10,29 @@
     3) KAGURA-VJ-Native-v3.1.1-Windows-Setup-Full-Local-AI.exe    (1-Click Native Windows GUI Setup - Full + Local Ollama AI)
 #>
 param(
-    [string]$ProjectRoot = 'D:\Antigravity Project\kagura-vj-rust',
-    [string]$ReleaseBin = 'D:\AI-Rust-Hub\rust\target-kagura-native\release\kagura-vj-native.exe',
+    [string]$ProjectRoot = '',
+    [string]$ReleaseBin = '',
     [string]$Version = '3.1.1'
 )
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
-if (-not (Test-Path $ReleaseBin)) {
-    throw "Missing $ReleaseBin - run cargo build --release first."
+if ([string]::IsNullOrWhiteSpace($ProjectRoot)) {
+    $ProjectRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
+}
+if ([string]::IsNullOrWhiteSpace($ReleaseBin)) {
+    $candidates = @(
+        'D:\AI-Rust-Hub\rust\target-kagura-native\release\kagura-vj-native.exe',
+        (Join-Path $ProjectRoot 'native-rust\target\release\kagura-vj-native.exe'),
+        (Join-Path $ProjectRoot 'kagura-vj-native.exe')
+    )
+    foreach ($c in $candidates) {
+        if (Test-Path $c) { $ReleaseBin = $c; break }
+    }
+}
+if ([string]::IsNullOrWhiteSpace($ReleaseBin) -or -not (Test-Path $ReleaseBin)) {
+    throw "Missing release binary ($ReleaseBin) - run cargo build --release first."
 }
 
 $RootExe       = Join-Path $ProjectRoot 'kagura-vj-native.exe'
