@@ -15,7 +15,6 @@ graphify-out/
 .codegraph/
 .claude/
 .wayfinder/
-.github/
 .agents/teamwork/
 orchestrator/
 CLAUDE.md

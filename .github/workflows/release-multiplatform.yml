@@ -1,0 +1,135 @@
+name: Build Multi-Platform Pure Rust Release (Windows, macOS, Linux)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Clippy & Unit Tests (Windows)
+        working-directory: native-rust
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+      - name: Build Windows Release Binary & Installers
+        shell: pwsh
+        run: |
+          Push-Location native-rust
+          cargo build --release
+          Pop-Location
+          Copy-Item native-rust/target/release/kagura-vj-native.exe kagura-vj-native.exe -Force
+          pwsh -NoProfile -ExecutionPolicy Bypass -File native-rust/installer/build-native-installers.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-artifacts
+          path: release-native/*.exe
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Clippy & Unit Tests (macOS)
+        working-directory: native-rust
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+      - name: Build macOS Metal Release & Package .app + .tar.gz
+        run: |
+          cd native-rust
+          cargo build --release
+          cd ..
+          mkdir -p dist-macos/app/"KAGURA VJ.app"/Contents/MacOS dist-macos/app/"KAGURA VJ.app"/Contents/Resources
+          cp native-rust/target/release/kagura-vj-native dist-macos/app/"KAGURA VJ.app"/Contents/MacOS/kagura-vj-native
+          chmod +x dist-macos/app/"KAGURA VJ.app"/Contents/MacOS/kagura-vj-native
+          cat > dist-macos/app/"KAGURA VJ.app"/Contents/Info.plist <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>KAGURA VJ</string>
+            <key>CFBundleDisplayName</key><string>KAGURA VJ</string>
+            <key>CFBundleIdentifier</key><string>jp.kagura.vj</string>
+            <key>CFBundleVersion</key><string>3.0.0</string>
+            <key>CFBundleShortVersionString</key><string>3.0.0</string>
+            <key>CFBundleExecutable</key><string>kagura-vj-native</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>NSHighResolutionCapable</key><true/>
+            <key>NSMicrophoneUsageDescription</key><string>KAGURA VJ captures live audio for real-time 60 FPS visual reactivity.</string>
+          </dict>
+          </plist>
+          PLIST
+          cp scripts/install-macos.sh dist-macos/install-macos.sh
+          chmod +x dist-macos/install-macos.sh
+          tar -czf KAGURA-VJ-v3.0.0-macOS-arm64.tar.gz -C dist-macos .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-artifacts
+          path: KAGURA-VJ-v3.0.0-macOS-arm64.tar.gz
+
+  build-linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Install Linux Native Audio & Windowing Dependencies (Zero WebKitGTK)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libgtk-3-dev libxkbcommon-dev libvulkan-dev pkg-config
+      - name: Clippy & Unit Tests (Linux)
+        working-directory: native-rust
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+      - name: Build Linux Vulkan Release & Package .tar.gz
+        run: |
+          cd native-rust
+          cargo build --release
+          cd ..
+          mkdir -p dist-linux/app
+          cp native-rust/target/release/kagura-vj-native dist-linux/app/kagura-vj-native
+          chmod +x dist-linux/app/kagura-vj-native
+          cp scripts/install-linux.sh dist-linux/install-linux.sh
+          chmod +x dist-linux/install-linux.sh
+          tar -czf KAGURA-VJ-v3.0.0-Linux-x86_64.tar.gz -C dist-linux .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-artifacts
+          path: KAGURA-VJ-v3.0.0-Linux-x86_64.tar.gz
+
+  publish-release:
+    needs: [build-windows, build-macos, build-linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: all-artifacts
+          merge-multiple: true
+      - name: Upload Multi-Platform Artifacts to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF#refs/tags/}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" all-artifacts/* --clobber
+          else
+            gh release create "$TAG" all-artifacts/* \
+              --title "KAGURA VJ ${TAG} — 100% Pure Rust GPU Engine (Windows / macOS / Linux)" \
+              --notes "Pure Native Rust + wgpu (DX12 / Metal / Vulkan) release — Zero WebView2, Zero Node.js. Created by Trần Bình."
+          fi
