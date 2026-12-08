@@ -1697,10 +1697,13 @@ impl KaguraNativeApp {
             ],
         };
 
+        let spec_gain = (0.45 + 0.55 * self.profile.stage.audio_sensitivity.clamp(0.1, 2.0)).clamp(0.5, 1.55);
         let mut audio_bytes = [0u8; 128];
         for i in 0..64 {
-            audio_bytes[i] = (dsp.spectrum64.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0) * 255.0) as u8;
-            audio_bytes[64 + i] = (dsp.peak_hold64.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0) * 255.0) as u8;
+            audio_bytes[i] =
+                ((dsp.spectrum64.get(i).copied().unwrap_or(0.0) * spec_gain).clamp(0.0, 1.0) * 255.0) as u8;
+            audio_bytes[64 + i] =
+                ((dsp.peak_hold64.get(i).copied().unwrap_or(0.0) * spec_gain).clamp(0.0, 1.0) * 255.0) as u8;
         }
 
         egui_wgpu::Callback::new_paint_callback(

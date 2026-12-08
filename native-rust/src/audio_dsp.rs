@@ -1241,14 +1241,20 @@ impl DspProcessor {
                 let k_hi = (hi_hz * fft_scale).floor().min(max_bin as f32) as usize;
                 let mag = if k_hi > k_lo {
                     let mut sum_mag = 0.0_f32;
+                    let mut max_mag = 0.0_f32;
                     for &db in &self.fft_db[k_lo..=k_hi] {
-                        sum_mag += if db.is_finite() {
+                        let m = if db.is_finite() {
                             10.0_f32.powf(db.clamp(-140.0, 24.0) / 20.0)
                         } else {
                             0.0
                         };
+                        sum_mag += m;
+                        if m > max_mag {
+                            max_mag = m;
+                        }
                     }
-                    sum_mag / ((k_hi - k_lo + 1) as f32)
+                    let mean_mag = sum_mag / ((k_hi - k_lo + 1) as f32);
+                    0.55 * max_mag + 0.45 * mean_mag
                 } else {
                     let frac_bin =
                         (self.spec64_centers[i] * fft_scale).clamp(1.0, max_bin as f32);
@@ -1274,31 +1280,31 @@ impl DspProcessor {
                     frame_max_db = db_comp;
                 }
             }
-            let target_headroom = (frame_max_db + 1.5).clamp(-14.0, 6.0);
+            let target_headroom = (frame_max_db + 1.0).clamp(-18.0, 4.0);
             let hr_tau = if target_headroom > self.spec_headroom_db {
-                0.045
+                0.12
             } else {
-                1.10
+                1.40
             };
             self.spec_headroom_db = ema(self.spec_headroom_db, target_headroom, dt_f32, hr_tau);
         }
 
-        let dyn_range_db = 50.0_f32;
+        let dyn_range_db = 38.0_f32;
         let floor_db = self.spec_headroom_db - dyn_range_db;
         for i in 0..64 {
             let gated = if silent {
                 0.0_f32
             } else {
                 let norm = clamp01((raw_band_db[i] - floor_db) / dyn_range_db);
-                clamp01((norm - 0.06) / 0.94).powf(1.32)
+                clamp01((norm - 0.08) / 0.92).powf(1.65)
             };
 
             let tau_spec = if gated > self.spectrum64[i] {
-                0.0045
+                0.0030
             } else if i < 20 {
-                0.075
+                0.052
             } else {
-                0.098
+                0.072
             };
             let mut next_s = ema(self.spectrum64[i], gated, dt_f32, tau_spec);
             if next_s < 1e-4 {
@@ -1308,12 +1314,12 @@ impl DspProcessor {
 
             if self.spectrum64[i] >= self.peak_hold64[i] {
                 self.peak_hold64[i] = self.spectrum64[i];
-                self.peak_hold_timer[i] = 0.22;
+                self.peak_hold_timer[i] = 0.18;
             } else if self.peak_hold_timer[i] > 0.0 {
                 self.peak_hold_timer[i] = (self.peak_hold_timer[i] - dt_f32).max(0.0);
             } else {
                 self.peak_hold64[i] =
-                    (self.peak_hold64[i] - 0.55 * dt_f32).max(self.spectrum64[i]);
+                    (self.peak_hold64[i] - 0.72 * dt_f32).max(self.spectrum64[i]);
                 if self.peak_hold64[i] < 1e-4 {
                     self.peak_hold64[i] = 0.0;
                 }
@@ -4468,6 +4474,74 @@ mod tests {
                 "expected low-band spectrum64 to visibly punch on beat {b} (peak={}, trough={})",
                 kick_spec_peaks[b],
                 kick_spec_troughs[b]
+            );
+        }
+    }
+
+    #[test]
+    fn spectrum64_breathes_sharply_on_135bpm_vinahouse_and_locks_bpm() {
+        let sr = 48_000_u32;
+        let dt = 1.0 / 60.0;
+        let hop = (sr as f64 * dt).round() as usize;
+        let mut dsp = DspProcessor::new(sr, AudioMode::Loopback);
+        let bpm = 135.0_f64;
+        let beat_period = 60.0 / bpm;
+        let total_beats = 18usize;
+        let total_frames = ((total_beats as f64 * beat_period) / dt).ceil() as usize;
+
+        let mut beat_peaks = vec![0.0_f32; total_beats];
+        let mut spec_peaks = vec![0.0_f32; total_beats];
+        let mut spec_troughs = vec![1.0_f32; total_beats];
+        let mut sample_idx = 0_u64;
+        let mut kick_ph = 0.0_f32;
+        let mut lead_ph = 0.0_f32;
+        let mut last_bpm = 0.0_f64;
+
+        for frame_idx in 1..=total_frames {
+            let chunk: Vec<f32> = (0..hop)
+                .map(|_| {
+                    let t = sample_idx as f64 / sr as f64;
+                    let beat_pos = (t % beat_period) as f32;
+                    let sample_dt = 1.0_f32 / sr as f32;
+                    let kick = if beat_pos < 0.12 {
+                        let f = 52.0 + 135.0 * (-beat_pos / 0.018).exp();
+                        kick_ph = (kick_ph + f * sample_dt).fract();
+                        0.92 * (-beat_pos / 0.048).exp() * (kick_ph * TAU).sin()
+                    } else {
+                        kick_ph = 0.0;
+                        0.0
+                    };
+                    // Bright high-energy Vinahouse offbeat lead
+                    lead_ph = (lead_ph + 660.0 * sample_dt).fract();
+                    let lead = 0.22 * (lead_ph * 2.0 - 1.0);
+                    sample_idx += 1;
+                    (kick + lead).clamp(-0.98, 0.98)
+                })
+                .collect();
+
+            let now = frame_idx as f64 * dt;
+            let f = dsp.process_samples(&chunk, now, dt);
+            last_bpm = f.bpm;
+            let b = ((now - 0.001).max(0.0) / beat_period).floor() as usize;
+            if b < total_beats {
+                beat_peaks[b] = beat_peaks[b].max(f.beat_pulse);
+                let low_band = f.spectrum64[6..16].iter().copied().fold(0.0_f32, f32::max);
+                spec_peaks[b] = spec_peaks[b].max(low_band);
+                spec_troughs[b] = spec_troughs[b].min(low_band);
+            }
+        }
+
+        assert!(
+            (last_bpm - bpm).abs() <= 2.5,
+            "expected 135 BPM Vinahouse lock within +-2.5 BPM, got {last_bpm:.2}"
+        );
+        for b in 2..total_beats {
+            assert!(beat_peaks[b] > 0.78, "beat {b} missed punch ({})", beat_peaks[b]);
+            assert!(
+                spec_peaks[b] - spec_troughs[b] >= 0.22,
+                "135 BPM beat {b} spectrum64 flat-topped (peak={}, trough={})",
+                spec_peaks[b],
+                spec_troughs[b]
             );
         }
     }
