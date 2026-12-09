@@ -1210,11 +1210,17 @@ fn fs_main(@location(0) tex_uv: vec2<f32>) -> @location(0) vec4<f32> {
         hdr *= 1.0 + drop_flash_boost * 0.35 * mix(1.0, 0.6, safe_strobe);
     }
 
-    // True GPU HDR Visual Hype Layer (Volumetric Lasers, Cryo FBM, Rave Searchlights, Katana, Lightning, Domain, Cinema 21:9)
-    hdr += eval_gpu_hype_hdr(tex_uv, asp, u_time, pulse, safe_strobe, h0_id, h0_prog, h0_env);
-    hdr += eval_gpu_hype_hdr(tex_uv, asp, u_time, pulse, safe_strobe, h1_id, h1_prog, h1_env);
-    let atmo_hype = eval_gpu_hype_atmo(tex_uv, asp, u_time, pulse, u.hype_extra.z);
-    hdr = hdr * atmo_hype.w + atmo_hype.rgb;
+    // True GPU HDR Visual Hype Layer — strictly early-out guarded so 0 ALU cost when no Hype is active!
+    if (h0_id > 0 && h0_env > 0.01) {
+        hdr += eval_gpu_hype_hdr(tex_uv, asp, u_time, pulse, safe_strobe, h0_id, h0_prog, h0_env);
+    }
+    if (h1_id > 0 && h1_env > 0.01) {
+        hdr += eval_gpu_hype_hdr(tex_uv, asp, u_time, pulse, safe_strobe, h1_id, h1_prog, h1_env);
+    }
+    if (u.hype_extra.z > 0.5) {
+        let atmo_hype = eval_gpu_hype_atmo(tex_uv, asp, u_time, pulse, u.hype_extra.z);
+        hdr = hdr * atmo_hype.w + atmo_hype.rgb;
+    }
 
     // Apply intensity & Hue Shift in linear HDR space
     hdr = hue_rotate(hdr * raw_inten, hue_rad);
@@ -1495,8 +1501,17 @@ pub fn next_gpu_frame_id() -> u64 {
 }
 
 impl KaguraGpuState {
+    #[cfg(test)]
     pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
-        let hdr_format = wgpu::TextureFormat::Rgba16Float;
+        Self::new_with_hdr(device, target_format, true)
+    }
+
+    pub fn new_with_hdr(device: &wgpu::Device, target_format: wgpu::TextureFormat, use_hdr_f16: bool) -> Self {
+        let hdr_format = if use_hdr_f16 {
+            wgpu::TextureFormat::Rgba16Float
+        } else {
+            wgpu::TextureFormat::Rgba8Unorm
+        };
 
         let make_ub = |label: &str| {
             device.create_buffer(&wgpu::BufferDescriptor {

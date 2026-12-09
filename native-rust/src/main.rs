@@ -1,4 +1,4 @@
-//! KAGURA VJ v3.1.3 — 100% Pure Rust GPU Visual Performance Engine (Zero WebView2, Zero Browser Overhead)
+//! KAGURA VJ v3.2.0 — 100% Pure Rust GPU Visual Performance Engine (Zero WebView2, Zero Browser Overhead)
 //!
 //! - Exact 1:1 Apple Pro-App Studio Graphite 5-Tab Zero-Scroll UX/UI (`1440×900` locked)
 //! - 268 Unique Native `wgpu` Shaders (238 Original + 30 World-Tour DJ Master Shaders — zero duplicate GLSL clones)
@@ -9,6 +9,15 @@
 //! - 3 AI Co-Pilot Backends: Embedded Neural MLP (`0 ms`), Acoustic 10Hz, Async Local Ollama LLM
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+// Force Windows Optimus / AMD Switchable Graphics laptops to run KAGURA VJ on the Discrete GPU (e.g. NVIDIA Quadro / RTX)!
+#[cfg(target_os = "windows")]
+#[no_mangle]
+pub static NvOptimusEnablement: u32 = 1;
+
+#[cfg(target_os = "windows")]
+#[no_mangle]
+pub static AmdPowerXpressRequestHighPerformance: u32 = 1;
 
 mod ai_director;
 mod app_icon;
@@ -663,6 +672,7 @@ struct KaguraNativeApp {
     stage_fs_sync_frames: u8,
     last_stage_px_size: [u32; 2],
     is_integrated_gpu: bool,
+    gpu_adapter_label: String,
     // Smooth Hysteresis Dynamic Resolution Scaling (DRS) + Tab 1 Filter Cache
     drs_low_fps_since: Option<Instant>,
     drs_high_fps_since: Option<Instant>,
@@ -730,9 +740,12 @@ impl KaguraNativeApp {
             .unwrap_or(0);
 
         let mut is_integrated_gpu = false;
+        let mut gpu_adapter_label = "GPU".to_owned();
         if let Some(render_state) = &cc.wgpu_render_state {
-            // Auto-detect Integrated GPU (Intel UHD/Iris, AMD Vega) -> start at crisp 0.85 scale (+38% FPS headroom!)
+            // Auto-detect Discrete GPU (NVIDIA Quadro/RTX, AMD RX -> full 1080p Rgba16Float HDR!)
+            // vs Integrated GPU (Intel UHD/Iris, AMD Vega -> fast Rgba8Unorm 2x fill-rate + 0.85 scale!)
             let info = render_state.adapter.get_info();
+            gpu_adapter_label = format!("{} ({:?})", info.name, info.backend);
             is_integrated_gpu = matches!(
                 info.device_type,
                 eframe::wgpu::DeviceType::IntegratedGpu | eframe::wgpu::DeviceType::Cpu
@@ -758,7 +771,8 @@ impl KaguraNativeApp {
                 }
             }
 
-            let mut gpu_state = KaguraGpuState::new(&render_state.device, render_state.target_format);
+            let use_hdr_f16 = !is_integrated_gpu && !profile.stage.adaptive.igpu_mode;
+            let mut gpu_state = KaguraGpuState::new_with_hdr(&render_state.device, render_state.target_format, use_hdr_f16);
             gpu_state.spawn_background_prewarmer(render_state.device.clone(), ordered_shaders);
             render_state
                 .renderer
@@ -946,6 +960,7 @@ impl KaguraNativeApp {
             stage_fs_sync_frames: 0,
             last_stage_px_size: [1920, 1080],
             is_integrated_gpu,
+            gpu_adapter_label,
             drs_low_fps_since: None,
             drs_high_fps_since: None,
             drs_last_change: now,
@@ -2214,7 +2229,7 @@ impl KaguraNativeApp {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        let ver_txt = "Kagura VJ v3.1.3 · Portable AI";
+                        let ver_txt = "Kagura VJ v3.2.0 · Portable AI";
                         if ui
                             .add(
                                 egui::Button::new(egui::RichText::new(ver_txt).size(10.8).color(COL_INK_MUTED))
@@ -2245,6 +2260,16 @@ impl KaguraNativeApp {
                         }
                         ui.label(egui::RichText::new("·").size(10.5).color(COL_INK_MUTED));
                         ui.label(
+                            egui::RichText::new(format!(
+                                "GPU: {} · {}",
+                                self.gpu_adapter_label,
+                                if self.is_integrated_gpu { "Fast 8-bit" } else { "HDR 16-bit" }
+                            ))
+                            .size(10.5)
+                            .color(COL_CYAN),
+                        );
+                        ui.label(egui::RichText::new("·").size(10.5).color(COL_INK_MUTED));
+                        ui.label(
                             egui::RichText::new(tr(lang, "Được tạo bởi Trần Bình", "Created by Trần Bình"))
                                 .size(10.8)
                                 .color(COL_INK_MUTED),
@@ -2256,11 +2281,11 @@ impl KaguraNativeApp {
 
     fn render_left_dock(&mut self, ctx: &egui::Context, dsp: &DspFrame, frame_id: u64, now: Instant) {
         let lang = self.lang();
-        // Always render Preview at crisp 1280×720 HD (or exact Stage monitor physical resolution when Stage is live!)
+        // When Stage is closed, render Preview at crisp 768×432 (2x supersampled for the 346×195 box, 3x faster than 720p!)
         let base_res = if self.stage_open {
             self.last_stage_px_size
         } else {
-            [1280, 720]
+            [768, 432]
         };
 
         egui::SidePanel::left("kagura_left_dock")
@@ -4591,8 +4616,8 @@ impl KaguraNativeApp {
         let mut open = self.about_open;
         egui::Window::new(tr(
             lang,
-            "Giới thiệu KAGURA VJ v3.1.3 · 100% Pure Rust GPU",
-            "About KAGURA VJ v3.1.3 · 100% Pure Rust GPU",
+            "Giới thiệu KAGURA VJ v3.2.0 · 100% Pure Rust GPU",
+            "About KAGURA VJ v3.2.0 · 100% Pure Rust GPU",
         ))
         .open(&mut open)
         .collapsible(false)
@@ -4605,7 +4630,7 @@ impl KaguraNativeApp {
                 paint_app_logo_badge(ui, Some(&self.app_logo_texture), 36.0);
                 ui.vertical(|ui| {
                     ui.label(
-                        egui::RichText::new("KAGURA VJ Native v3.1.3 · Obsidian Broadcast Studio")
+                        egui::RichText::new("KAGURA VJ Native v3.2.0 · Obsidian Broadcast Studio")
                             .size(13.0)
                             .strong()
                             .color(egui::Color32::WHITE),
@@ -4631,8 +4656,8 @@ impl KaguraNativeApp {
                 AboutTab::Overview => {
                     ui.label(tr(
                         lang,
-                        "KAGURA VJ v3.1.3 là hệ thống trình diễn thị giác thời gian thực 100% Native Rust + wgpu (DirectX 12 / Vulkan / Metal, 0% WebView2) dành cho DJ, lễ hội âm nhạc và màn hình LED sân khấu.",
-                        "KAGURA VJ v3.1.3 is a 100% Native Rust + wgpu (DirectX 12 / Vulkan / Metal, 0% WebView2) real-time visual performance engine built for DJs, festivals, and LED stage walls.",
+                        "KAGURA VJ v3.2.0 là hệ thống trình diễn thị giác thời gian thực 100% Native Rust + wgpu (DirectX 12 / Vulkan / Metal, 0% WebView2) dành cho DJ, lễ hội âm nhạc và màn hình LED sân khấu.",
+                        "KAGURA VJ v3.2.0 is a 100% Native Rust + wgpu (DirectX 12 / Vulkan / Metal, 0% WebView2) real-time visual performance engine built for DJs, festivals, and LED stage walls.",
                     ));
                     ui.separator();
                     ui.label("• 268 Shader Native GPU độc bản (238 cảnh gốc + 30 World-Tour Master) · 27 Bảng màu.");
@@ -5068,20 +5093,49 @@ fn install_crash_log_hook() {
 fn main() -> eframe::Result<()> {
     install_crash_log_hook();
     let app_icon = build_native_window_icon();
+    let mut wgpu_options = egui_wgpu::WgpuConfiguration::default();
+    let mut setup_new = egui_wgpu::WgpuSetupCreateNew {
+        power_preference: eframe::wgpu::PowerPreference::HighPerformance,
+        ..Default::default()
+    };
+    // Explicitly prioritize Discrete GPU (NVIDIA Quadro / RTX / AMD Radeon) over Integrated GPU on Optimus laptops!
+    setup_new.native_adapter_selector = Some(Arc::new(|adapters, surface| {
+        let is_ok = |a: &eframe::wgpu::Adapter| surface.map(|s| a.is_surface_supported(s)).unwrap_or(true);
+        if let Some(discrete) = adapters
+            .iter()
+            .find(|a| a.get_info().device_type == eframe::wgpu::DeviceType::DiscreteGpu && is_ok(a))
+        {
+            return Ok(discrete.clone());
+        }
+        if let Some(igpu) = adapters
+            .iter()
+            .find(|a| a.get_info().device_type == eframe::wgpu::DeviceType::IntegratedGpu && is_ok(a))
+        {
+            return Ok(igpu.clone());
+        }
+        adapters
+            .iter()
+            .find(|a| is_ok(a))
+            .cloned()
+            .ok_or_else(|| "No compatible wgpu adapter found".to_owned())
+    }));
+    wgpu_options.wgpu_setup = egui_wgpu::WgpuSetup::CreateNew(setup_new);
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("KAGURA VJ v3.1.3 — Real-Time 60 FPS DJ/VJ Visual Engine")
+            .with_title("KAGURA VJ v3.2.0 — Real-Time 60 FPS DJ/VJ Visual Engine")
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([1180.0, 760.0])
             .with_icon((*app_icon).clone()),
         renderer: eframe::Renderer::Wgpu,
+        wgpu_options,
         // Disable blocking FIFO VSync so Dual-Viewport (Control + F11 Stage) never serializes two 16.6ms Present() stalls!
         // Windows DWM & macOS Compositor still present borderless fullscreen tear-free while paced cleanly at 60 FPS.
         vsync: false,
         ..Default::default()
     };
     eframe::run_native(
-        "KAGURA VJ v3.1.3",
+        "KAGURA VJ v3.2.0",
         options,
         Box::new(|cc| Ok(Box::new(KaguraNativeApp::new(cc)))),
     )

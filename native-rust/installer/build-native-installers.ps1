@@ -1,18 +1,18 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-  KAGURA VJ Native v3.1.3 - 100% Pure Rust GPU Release & Native Windows Installer Packager
+  KAGURA VJ Native v3.2.0 - 100% Pure Rust GPU Release & Native Windows Installer Packager
   Created by Trần Bình (© 2026 Trần Bình)
 
   Produces under .\release-native\:
-    1) KAGURA-VJ-Native-v3.1.3-Portable.exe                       (Single-File Portable Native GPU .exe - 0% WebView2)
-    2) KAGURA-VJ-Native-v3.1.3-Windows-Setup.exe                  (1-Click Native Windows GUI Setup - Offline Embedded Neural AI)
-    3) KAGURA-VJ-Native-v3.1.3-Windows-Setup-Full-Local-AI.exe    (1-Click Native Windows GUI Setup - Full + Local Ollama AI)
+    1) KAGURA-VJ-Native-v3.2.0-Portable.exe                       (Single-File Portable Native GPU .exe - 0% WebView2)
+    2) KAGURA-VJ-Native-v3.2.0-Windows-Setup.exe                  (1-Click Native Windows GUI Setup - Offline Embedded Neural AI)
+    3) KAGURA-VJ-Native-v3.2.0-Windows-Setup-Full-Local-AI.exe    (1-Click Native Windows GUI Setup - Full + Local Ollama AI)
 #>
 param(
     [string]$ProjectRoot = '',
     [string]$ReleaseBin = '',
-    [string]$Version = '3.1.3'
+    [string]$Version = '3.2.0'
 )
 
 $ErrorActionPreference = 'Stop'
