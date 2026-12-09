@@ -10,13 +10,13 @@ using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-[assembly: AssemblyTitle("KAGURA VJ Native v3.2.0 Setup")]
-[assembly: AssemblyDescription("KAGURA VJ Native v3.2.0 Windows Installer (100% Pure Rust DX12/Vulkan · 0% WebView2) — Created by Trần Bình")]
+[assembly: AssemblyTitle("KAGURA VJ Native v3.2.1 Setup")]
+[assembly: AssemblyDescription("KAGURA VJ Native v3.2.1 Windows Installer (100% Pure Rust DX12/Vulkan · 0% WebView2) — Created by Trần Bình")]
 [assembly: AssemblyCompany("Trần Bình")]
-[assembly: AssemblyProduct("KAGURA VJ Native v3.2.0")]
+[assembly: AssemblyProduct("KAGURA VJ Native v3.2.1")]
 [assembly: AssemblyCopyright("© 2026 Trần Bình. All rights reserved.")]
-[assembly: AssemblyVersion("3.2.0.0")]
-[assembly: AssemblyFileVersion("3.2.0.0")]
+[assembly: AssemblyVersion("3.2.1.0")]
+[assembly: AssemblyFileVersion("3.2.1.0")]
 
 namespace KaguraNativeSetup
 {
@@ -138,7 +138,7 @@ namespace KaguraNativeSetup
             }
 
             report(25, "100% Native DirectX 12 / Vulkan GPU — Không cần WebView2 Runtime!");
-            report(35, "Đang giải nén KAGURA VJ Native v3.2.0 vào: " + installDir);
+            report(35, "Đang giải nén KAGURA VJ Native v3.2.1 vào: " + installDir);
             Directory.CreateDirectory(installDir);
 
             var installedFiles = new System.Collections.Generic.List<string>();
@@ -187,13 +187,13 @@ namespace KaguraNativeSetup
             if (createDesktopShortcut)
             {
                 string desk = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
-                CreateShortcut(Path.Combine(desk, "KAGURA VJ Native.lnk"), exePath, installDir, "", "KAGURA VJ Native v3.2.0 — Được tạo bởi Trần Bình");
+                CreateShortcut(Path.Combine(desk, "KAGURA VJ Native.lnk"), exePath, installDir, "", "KAGURA VJ Native v3.2.1 — Được tạo bởi Trần Bình");
             }
             if (createStartMenuShortcut)
             {
                 string startDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "KAGURA VJ Native");
                 Directory.CreateDirectory(startDir);
-                CreateShortcut(Path.Combine(startDir, "KAGURA VJ Native.lnk"), exePath, installDir, "", "KAGURA VJ Native v3.2.0 — Được tạo bởi Trần Bình");
+                CreateShortcut(Path.Combine(startDir, "KAGURA VJ Native.lnk"), exePath, installDir, "", "KAGURA VJ Native v3.2.1 — Được tạo bởi Trần Bình");
                 if (File.Exists(uninstallExe))
                 {
                     CreateShortcut(
@@ -201,7 +201,7 @@ namespace KaguraNativeSetup
                         uninstallExe,
                         installDir,
                         "",
-                        "Gỡ cài đặt KAGURA VJ Native v3.2.0"
+                        "Gỡ cài đặt KAGURA VJ Native v3.2.1"
                     );
                 }
             }
@@ -219,7 +219,7 @@ namespace KaguraNativeSetup
                 report(94, "Embedded Neural AI nhúng sẵn trong .exe đã sẵn sàng 100% offline.");
             }
 
-            report(100, "Cài đặt KAGURA VJ Native v3.2.0 hoàn tất!");
+            report(100, "Cài đặt KAGURA VJ Native v3.2.1 hoàn tất!");
         }
 
         private static string FindOllamaExe()
@@ -323,8 +323,8 @@ namespace KaguraNativeSetup
                 using (var key = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\KaguraVJNative"))
                 {
                     if (key == null) return;
-                    key.SetValue("DisplayName", "KAGURA VJ Native v3.2.0 (" + EditionShort + ")");
-                    key.SetValue("DisplayVersion", "3.2.0");
+                    key.SetValue("DisplayName", "KAGURA VJ Native v3.2.1 (" + EditionShort + ")");
+                    key.SetValue("DisplayVersion", "3.2.1");
                     key.SetValue("Publisher", "Trần Bình");
                     key.SetValue("InstallLocation", installDir);
                     key.SetValue("InstallDate", DateTime.Now.ToString("yyyyMMdd"));
@@ -365,7 +365,7 @@ namespace KaguraNativeSetup
 
         public WizardForm()
         {
-            Text = "Cài đặt KAGURA VJ Native v3.2.0";
+            Text = "Cài đặt KAGURA VJ Native v3.2.1";
             ClientSize = new Size(510, InstallerCore.IsFullLocalAiEdition ? 336 : 292);
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
@@ -378,7 +378,7 @@ namespace KaguraNativeSetup
             var header = new Panel { Dock = DockStyle.Top, Height = 64, BackColor = BgSurface };
             header.Controls.Add(new Label
             {
-                Text = "KAGURA VJ Native v3.2.0",
+                Text = "KAGURA VJ Native v3.2.1",
                 Font = new Font("Segoe UI", 13.5f, FontStyle.Bold),
                 ForeColor = Color.White,
                 AutoSize = true,

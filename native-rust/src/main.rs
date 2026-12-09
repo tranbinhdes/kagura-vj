@@ -1,4 +1,4 @@
-//! KAGURA VJ v3.2.0 — 100% Pure Rust GPU Visual Performance Engine (Zero WebView2, Zero Browser Overhead)
+//! KAGURA VJ v3.2.1 — 100% Pure Rust GPU Visual Performance Engine (Zero WebView2, Zero Browser Overhead)
 //!
 //! - Exact 1:1 Apple Pro-App Studio Graphite 5-Tab Zero-Scroll UX/UI (`1440×900` locked)
 //! - 268 Unique Native `wgpu` Shaders (238 Original + 30 World-Tour DJ Master Shaders — zero duplicate GLSL clones)
@@ -54,7 +54,7 @@ use crate::fx_catalogs::{
 };
 use crate::gpu_stage::{
     next_gpu_frame_id, GpuUniforms, KaguraGpuState, PostCompositeUniforms, ShaderCatalogData, ShaderEntry,
-    StageAtmosphereMode, StagePaintCallback,
+    ShaderReadyHandle, StageAtmosphereMode, StagePaintCallback,
 };
 use crate::hype_fx::{
     paint_active_hype_effects, HypeRuntime, HypeTriggerKind, CROWD_HYPE_SPECS,
@@ -604,6 +604,9 @@ struct KaguraNativeApp {
     selected_mood_idx: usize,
     selected_shader_idx: usize,
     outgoing_shader: Option<(usize, Instant, usize)>, // (prev_shader_idx, started_at, transition_idx)
+    pending_shader_switch: Option<(usize, usize, Instant)>, // (next_idx, tr_idx, queued_at) — waits for async compile so t starts at 0.0!
+    transition_seq: u64,
+    shader_ready: Option<ShaderReadyHandle>,
     selected_transition_idx: usize,
     selected_palette_idx: Option<usize>, // None = Auto by Mood
     selected_post_fx_idx: usize,
@@ -741,6 +744,7 @@ impl KaguraNativeApp {
 
         let mut is_integrated_gpu = false;
         let mut gpu_adapter_label = "GPU".to_owned();
+        let mut shader_ready = None;
         if let Some(render_state) = &cc.wgpu_render_state {
             // Auto-detect Discrete GPU (NVIDIA Quadro/RTX, AMD RX -> full 1080p Rgba16Float HDR!)
             // vs Integrated GPU (Intel UHD/Iris, AMD Vega -> fast Rgba8Unorm 2x fill-rate + 0.85 scale!)
@@ -773,7 +777,7 @@ impl KaguraNativeApp {
 
             let use_hdr_f16 = !is_integrated_gpu && !profile.stage.adaptive.igpu_mode;
             let mut gpu_state = KaguraGpuState::new_with_hdr(&render_state.device, render_state.target_format, use_hdr_f16);
-            gpu_state.spawn_background_prewarmer(render_state.device.clone(), ordered_shaders);
+            shader_ready = Some(gpu_state.spawn_background_prewarmer(render_state.device.clone(), ordered_shaders));
             render_state
                 .renderer
                 .write()
@@ -908,6 +912,9 @@ impl KaguraNativeApp {
             selected_mood_idx,
             selected_shader_idx,
             outgoing_shader: None,
+            pending_shader_switch: None,
+            transition_seq: 0,
+            shader_ready,
             selected_transition_idx,
             selected_palette_idx,
             selected_post_fx_idx,
@@ -1036,6 +1043,24 @@ impl KaguraNativeApp {
         self.stage_fs_sync_frames = 0;
     }
 
+    fn commit_shader_switch(&mut self, next_idx: usize, tr_idx: usize, now: Instant) {
+        if next_idx >= self.catalog.shaders.len() || next_idx == self.selected_shader_idx {
+            return;
+        }
+        let prev = self.selected_shader_idx;
+        self.selected_shader_idx = next_idx;
+        self.profile.stage.shader_id = self.catalog.shaders[next_idx].id.clone();
+        self.deck
+            .record_shader(next_idx, self.catalog.shaders[next_idx].pipeline_key());
+        self.transition_seq = self.transition_seq.wrapping_add(1).max(1);
+        self.outgoing_shader = Some((prev, now, tr_idx));
+        if let Some(sr) = &self.shader_ready {
+            sr.set_transition_active(true);
+        }
+        self.hold_guard.mark_shader_switch(now);
+        self.pending_mood_shader_sync = false;
+    }
+
     fn switch_shader_with_transition(&mut self, next_idx: usize, now: Instant) {
         if next_idx >= self.catalog.shaders.len() || next_idx == self.selected_shader_idx {
             return;
@@ -1053,14 +1078,19 @@ impl KaguraNativeApp {
         } else {
             self.selected_transition_idx
         };
-        let prev = self.selected_shader_idx;
-        self.selected_shader_idx = next_idx;
-        self.profile.stage.shader_id = self.catalog.shaders[next_idx].id.clone();
-        self.deck
-            .record_shader(next_idx, self.catalog.shaders[next_idx].pipeline_key());
-        self.outgoing_shader = Some((prev, now, tr_idx));
-        self.hold_guard.mark_shader_switch(now);
-        self.pending_mood_shader_sync = false;
+
+        // Zero-teleport guard: if the target shader pipeline is still compiling on the background thread,
+        // prioritize it immediately and hold the current scene cleanly until ready, THEN start transition at t=0.0!
+        if let Some(sr) = &self.shader_ready {
+            let target = &self.catalog.shaders[next_idx];
+            if !sr.is_ready(target.pipeline_key()) {
+                sr.request_urgent(target);
+                self.pending_shader_switch = Some((next_idx, tr_idx, now));
+                return;
+            }
+        }
+        self.pending_shader_switch = None;
+        self.commit_shader_switch(next_idx, tr_idx, now);
     }
 
     fn select_mood(&mut self, mood_idx: usize, manual: bool, now: Instant) {
@@ -1490,6 +1520,22 @@ impl KaguraNativeApp {
             self.blackout_alpha = target_blk;
         }
 
+        // Fire any armed pending shader switch the exact frame its GPU pipeline finishes compiling (t = 0.000!)
+        if let Some((next_idx, tr_idx, queued_at)) = self.pending_shader_switch {
+            let ready = self
+                .shader_ready
+                .as_ref()
+                .zip(self.catalog.shaders.get(next_idx))
+                .is_none_or(|(sr, sh)| sr.is_ready(sh.pipeline_key()));
+            if ready || now.duration_since(queued_at) >= Duration::from_millis(1200) {
+                self.pending_shader_switch = None;
+                self.commit_shader_switch(next_idx, tr_idx, now);
+            }
+        }
+        if let Some(sr) = &self.shader_ready {
+            sr.set_transition_active(self.outgoing_shader.is_some());
+        }
+
         // Prune expired One-Shot Crowd Hype triggers
         self.hype_runtime.prune_expired(now);
 
@@ -1623,8 +1669,8 @@ impl KaguraNativeApp {
         );
 
         // Smooth 3-Step Dynamic Resolution Scaling (DRS: 1.00 <-> 0.85 <-> 0.70) with Hysteresis Cooldown
-        // Prevents FBO reallocation thrashing while keeping iGPU/4K rigs locked solidly near 60 FPS!
-        if self.profile.stage.adaptive.mode == "auto" {
+        // Never resize FBOs mid-transition (`outgoing_shader.is_none()`) so scene switches never hitch!
+        if self.profile.stage.adaptive.mode == "auto" && self.outgoing_shader.is_none() {
             let cooldown_ok = now.duration_since(self.drs_last_change) >= Duration::from_millis(2500);
             if self.fps_smooth < 52.0 {
                 self.drs_high_fps_since = None;
@@ -1678,18 +1724,12 @@ impl KaguraNativeApp {
             pal4[i] = [pal[i][0], pal[i][1], pal[i][2], 1.0];
         }
 
-        let mut scale = if self.profile.stage.adaptive.igpu_mode {
+        let scale = if self.profile.stage.adaptive.igpu_mode {
             self.profile.stage.adaptive.render_scale.min(0.70)
         } else {
             self.profile.stage.adaptive.render_scale
         }
         .clamp(0.5, 1.0);
-        if self.catalog.shaders[self.selected_shader_idx].gpu_cost == "high"
-            && self.profile.stage.adaptive.mode == "auto"
-            && self.fps_smooth < 56.0
-        {
-            scale = scale.min(0.80);
-        }
         let target_w = ((stage_pixel_size[0] as f32 * scale).round() as u32).clamp(320, 1920);
         let target_h = ((stage_pixel_size[1] as f32 * scale).round() as u32).clamp(180, 1080);
 
@@ -1807,10 +1847,12 @@ impl KaguraNativeApp {
                 ((dsp.peak_hold64.get(i).copied().unwrap_or(0.0) * spec_gain).clamp(0.0, 1.0) * 255.0) as u8;
         }
 
+        let active_trans_seq = if shader_b_pair.is_some() { self.transition_seq } else { 0 };
         egui_wgpu::Callback::new_paint_callback(
             egui::Rect::NOTHING,
             StagePaintCallback {
                 frame_id,
+                transition_seq: active_trans_seq,
                 target_w,
                 target_h,
                 shader_a,
@@ -2229,7 +2271,7 @@ impl KaguraNativeApp {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        let ver_txt = "Kagura VJ v3.2.0 · Portable AI";
+                        let ver_txt = "Kagura VJ v3.2.1 · Portable AI";
                         if ui
                             .add(
                                 egui::Button::new(egui::RichText::new(ver_txt).size(10.8).color(COL_INK_MUTED))
@@ -4616,8 +4658,8 @@ impl KaguraNativeApp {
         let mut open = self.about_open;
         egui::Window::new(tr(
             lang,
-            "Giới thiệu KAGURA VJ v3.2.0 · 100% Pure Rust GPU",
-            "About KAGURA VJ v3.2.0 · 100% Pure Rust GPU",
+            "Giới thiệu KAGURA VJ v3.2.1 · 100% Pure Rust GPU",
+            "About KAGURA VJ v3.2.1 · 100% Pure Rust GPU",
         ))
         .open(&mut open)
         .collapsible(false)
@@ -4630,7 +4672,7 @@ impl KaguraNativeApp {
                 paint_app_logo_badge(ui, Some(&self.app_logo_texture), 36.0);
                 ui.vertical(|ui| {
                     ui.label(
-                        egui::RichText::new("KAGURA VJ Native v3.2.0 · Obsidian Broadcast Studio")
+                        egui::RichText::new("KAGURA VJ Native v3.2.1 · Obsidian Broadcast Studio")
                             .size(13.0)
                             .strong()
                             .color(egui::Color32::WHITE),
@@ -4656,8 +4698,8 @@ impl KaguraNativeApp {
                 AboutTab::Overview => {
                     ui.label(tr(
                         lang,
-                        "KAGURA VJ v3.2.0 là hệ thống trình diễn thị giác thời gian thực 100% Native Rust + wgpu (DirectX 12 / Vulkan / Metal, 0% WebView2) dành cho DJ, lễ hội âm nhạc và màn hình LED sân khấu.",
-                        "KAGURA VJ v3.2.0 is a 100% Native Rust + wgpu (DirectX 12 / Vulkan / Metal, 0% WebView2) real-time visual performance engine built for DJs, festivals, and LED stage walls.",
+                        "KAGURA VJ v3.2.1 là hệ thống trình diễn thị giác thời gian thực 100% Native Rust + wgpu (DirectX 12 / Vulkan / Metal, 0% WebView2) dành cho DJ, lễ hội âm nhạc và màn hình LED sân khấu.",
+                        "KAGURA VJ v3.2.1 is a 100% Native Rust + wgpu (DirectX 12 / Vulkan / Metal, 0% WebView2) real-time visual performance engine built for DJs, festivals, and LED stage walls.",
                     ));
                     ui.separator();
                     ui.label("• 268 Shader Native GPU độc bản (238 cảnh gốc + 30 World-Tour Master) · 27 Bảng màu.");
@@ -5123,7 +5165,7 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("KAGURA VJ v3.2.0 — Real-Time 60 FPS DJ/VJ Visual Engine")
+            .with_title("KAGURA VJ v3.2.1 — Real-Time 60 FPS DJ/VJ Visual Engine")
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([1180.0, 760.0])
             .with_icon((*app_icon).clone()),
@@ -5135,7 +5177,7 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
     eframe::run_native(
-        "KAGURA VJ v3.2.0",
+        "KAGURA VJ v3.2.1",
         options,
         Box::new(|cc| Ok(Box::new(KaguraNativeApp::new(cc)))),
     )
