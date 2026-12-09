@@ -29,7 +29,7 @@ jobs:
           cargo build --release
           Pop-Location
           Copy-Item native-rust/target/release/kagura-vj-native.exe kagura-vj-native.exe -Force
-          pwsh -NoProfile -ExecutionPolicy Bypass -File native-rust/installer/build-native-installers.ps1 -Version 3.1.2
+          pwsh -NoProfile -ExecutionPolicy Bypass -File native-rust/installer/build-native-installers.ps1 -Version 3.1.3
       - uses: actions/upload-artifact@v4
         with:
           name: windows-artifacts
@@ -63,8 +63,8 @@ jobs:
             <key>CFBundleName</key><string>KAGURA VJ</string>
             <key>CFBundleDisplayName</key><string>KAGURA VJ</string>
             <key>CFBundleIdentifier</key><string>jp.kagura.vj</string>
-            <key>CFBundleVersion</key><string>3.1.2</string>
-            <key>CFBundleShortVersionString</key><string>3.1.2</string>
+            <key>CFBundleVersion</key><string>3.1.3</string>
+            <key>CFBundleShortVersionString</key><string>3.1.3</string>
             <key>CFBundleExecutable</key><string>kagura-vj-native</string>
             <key>CFBundlePackageType</key><string>APPL</string>
             <key>NSHighResolutionCapable</key><true/>
@@ -74,11 +74,11 @@ jobs:
           PLIST
           cp scripts/install-macos.sh dist-macos/install-macos.sh
           chmod +x dist-macos/install-macos.sh
-          tar -czf KAGURA-VJ-v3.1.2-macOS-arm64.tar.gz -C dist-macos .
+          tar -czf KAGURA-VJ-v3.1.3-macOS-arm64.tar.gz -C dist-macos .
       - uses: actions/upload-artifact@v4
         with:
           name: macos-artifacts
-          path: KAGURA-VJ-v3.1.2-macOS-arm64.tar.gz
+          path: KAGURA-VJ-v3.1.3-macOS-arm64.tar.gz
 
   build-linux:
     runs-on: ubuntu-22.04
@@ -106,11 +106,11 @@ jobs:
           chmod +x dist-linux/app/kagura-vj-native
           cp scripts/install-linux.sh dist-linux/install-linux.sh
           chmod +x dist-linux/install-linux.sh
-          tar -czf KAGURA-VJ-v3.1.2-Linux-x86_64.tar.gz -C dist-linux .
+          tar -czf KAGURA-VJ-v3.1.3-Linux-x86_64.tar.gz -C dist-linux .
       - uses: actions/upload-artifact@v4
         with:
           name: linux-artifacts
-          path: KAGURA-VJ-v3.1.2-Linux-x86_64.tar.gz
+          path: KAGURA-VJ-v3.1.3-Linux-x86_64.tar.gz
 
   publish-release:
     needs: [build-windows, build-macos, build-linux]

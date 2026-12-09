@@ -732,15 +732,15 @@ pub fn build_drop_impact_catalog() -> Vec<DropImpactPreset> {
         ("Sóng Chấn Động Ba Lớp", "Triple Sonic Boom", "pfx_prism_08", Some(CrowdHypeId::ShockwaveDrop)),
         ("Lồng Laser Hoàng Kim", "Royal Gold Laser Cage", "pfx_laser_06", Some(CrowdHypeId::ConfettiCannon)),
         ("Cầu Vồng Quang Phổ EDM", "Rainbow Festival Drop", "pfx_laser_09", Some(CrowdHypeId::LaserFanDrop)),
-        (" Cú Đấm Trọng Lực G-Force", "G-Force Woofer Slam", "pfx_warp_10", Some(CrowdHypeId::Jump)),
+        (" Cú Đấm Trọng Lực G-Force", "G-Force Woofer Slam", "pfx_warp_10", Some(CrowdHypeId::ShockwaveDrop)),
         ("Màn Khói Lạnh & Laser", "Cryo Haze & Lasers", "pfx_laser_07", Some(CrowdHypeId::CryoCo2Jet)),
         ("Cắt Nhịp Manga Đen Trắng", "Manga Monochrome Impact", "pfx_strobe_05", Some(CrowdHypeId::KatanaSlash)),
         ("Nhiễu Băng Phonk Quỷ", "Phonk Drift Distortion", "pfx_glitch_09", Some(CrowdHypeId::DomainDarken)),
         (" Lốc Xoáy Không Gian 8 Cánh", "8-Fold Vortex Drop", "pfx_kaleido_06", Some(CrowdHypeId::SpeedlineHyper)),
-        ("Đèn Quét Trái-Phải Sân Khấu", "Left-Right Crowd Sweep", "pfx_laser_05", Some(CrowdHypeId::LeftRightWave)),
-        (" Giơ Tay Toàn Sân Khấu", "Mainstage Hands Up Drop", "pfx_bloom_02", Some(CrowdHypeId::HandsUp)),
-        (" Nhảy Lên Theo Bass", "Crowd Jump Bass Drop", "pfx_warp_07", Some(CrowdHypeId::Jump)),
-        (" Hò Reo Đỉnh Cao Trào", "Peak Crowd Roar Drop", "pfx_bloom_07", Some(CrowdHypeId::MakeNoise)),
+        ("Đèn Quét Trái-Phải Sân Khấu", "Left-Right Stage Sweep", "pfx_laser_05", Some(CrowdHypeId::LaserFanDrop)),
+        (" Ánh Sáng Bùng Nổ Sân Khấu", "Mainstage Flare Drop", "pfx_bloom_02", Some(CrowdHypeId::ConfettiCannon)),
+        (" Xung Kích Nhịp Bass", "Sub-Bass Impact Drop", "pfx_warp_07", Some(CrowdHypeId::ShockwaveDrop)),
+        (" Pháo Khói Đỉnh Cao Trào", "Peak Cryo Blast Drop", "pfx_bloom_07", Some(CrowdHypeId::CryoCo2Jet)),
         (" Khúc Xạ Kính Lỏng 2026", "Liquid Glass Drop", "pfx_prism_03", Some(CrowdHypeId::ShockwaveDrop)),
         (" Lưỡi Dao Titan Tách Trục", "Titanium Split Drop", "pfx_strobe_06", Some(CrowdHypeId::KatanaSlash)),
         (" Bão Điện Từ Shibuya", "Shibuya EMP Blast", "pfx_glitch_06", Some(CrowdHypeId::ThunderStrike)),
@@ -777,7 +777,7 @@ mod tests {
         assert_eq!(pfx.len(), 109, "9 core + 100 new Post-FX = 109");
         assert_eq!(dr.len(), 54, "4 core + 50 new Drop FX = 54");
 
-        // Verify every DropImpactPreset references a valid PostFxPreset ID!
+        // Verify every DropImpactPreset references a valid PostFxPreset ID and NEVER auto-triggers text callouts!
         for d in &dr {
             assert!(
                 pfx.iter().any(|p| p.id == d.post_fx_id),
@@ -785,6 +785,14 @@ mod tests {
                 d.id,
                 d.post_fx_id
             );
+            if let Some(h) = d.paired_hype {
+                assert!(
+                    !h.is_text_callout(),
+                    "Drop preset `{}` must NEVER auto-trigger text callout hype {:?}",
+                    d.id,
+                    h
+                );
+            }
         }
     }
 }

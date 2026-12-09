@@ -248,6 +248,10 @@ pub struct PostCompositeUniforms {
     pub accent2_col: [f32; 4],
     /// Video VJ composite params `[opacity (0..1), blend_mode (0..4), active_flag (0/1), reserved]`
     pub video_params: [f32; 4],
+    /// GPU HDR Hype slots `[slot0_id, slot0_prog, slot1_id, slot1_prog]`
+    pub hype_slot: [f32; 4],
+    /// GPU HDR Hype envelopes & flags `[slot0_env, slot1_env, atmosphere_bitmask, slot0_elapsed]`
+    pub hype_extra: [f32; 4],
 }
 
 impl Default for PostCompositeUniforms {
@@ -263,6 +267,8 @@ impl Default for PostCompositeUniforms {
             accent_col: [0.0, 0.85, 1.0, 1.0],
             accent2_col: [0.91, 0.36, 0.25, 1.0],
             video_params: [0.0; 4],
+            hype_slot: [0.0; 4],
+            hype_extra: [0.0; 4],
         }
     }
 }
@@ -377,6 +383,8 @@ struct PostU {
     accent_col: vec4<f32>,
     accent2_col: vec4<f32>,
     video_params: vec4<f32>,
+    hype_slot: vec4<f32>,
+    hype_extra: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: PostU;
@@ -612,6 +620,347 @@ fn sample_transition_raw(uv: vec2<f32>) -> vec3<f32> {
     return mix(b, a, s);
 }
 
+fn hype_vnoise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u2 = f * f * (3.0 - 2.0 * f);
+    let a = hash21(i);
+    let b = hash21(i + vec2<f32>(1.0, 0.0));
+    let c = hash21(i + vec2<f32>(0.0, 1.0));
+    let d = hash21(i + vec2<f32>(1.0, 1.0));
+    return mix(mix(a, b, u2.x), mix(c, d, u2.x), u2.y);
+}
+
+fn hype_fbm(p_in: vec2<f32>) -> f32 {
+    var v = 0.0;
+    var a = 0.52;
+    var p = p_in;
+    for (var i: i32 = 0; i < 3; i = i + 1) {
+        v += a * hype_vnoise(p);
+        p = p * 2.07 + vec2<f32>(13.4, 7.9);
+        a *= 0.5;
+    }
+    return v;
+}
+
+/// Applies real screen-space UV warping for refractive Hype FX (Shockwave, Singularity Black Hole, Katana Slice).
+fn apply_hype_uv_warp(uv_in: vec2<f32>, asp: f32, hid: i32, prog: f32, env: f32) -> vec2<f32> {
+    if (hid == 0 || env <= 0.01) {
+        return uv_in;
+    }
+    var uv = uv_in;
+    let p = (uv - 0.5) * vec2<f32>(asp, 1.0);
+    let r = length(p);
+    let dir = p / max(r, 1e-4);
+
+    if (hid == 1) {
+        // Real Refractive Triple Shockwave: physically bends background UV outward!
+        let ease = 1.0 - pow(1.0 - prog, 2.2);
+        let r1 = ease * 0.92;
+        let r2 = clamp((prog - 0.14) / 0.86, 0.0, 1.0) * 0.84;
+        let w1 = exp(-abs(r - r1) * 26.0) * sin((r - r1) * 44.0) * (1.0 - prog);
+        let w2 = exp(-abs(r - r2) * 22.0) * (1.0 - prog) * 0.6;
+        uv = clamp(uv + dir * (w1 + w2) * 0.045 * env / vec2<f32>(asp, 1.0), vec2<f32>(0.001), vec2<f32>(0.999));
+    } else if (hid == 2) {
+        // Singularity Black-Hole Gravitational Lensing -> Supernova Push!
+        if (prog < 0.52) {
+            let p_in = prog / 0.52;
+            let pull = exp(-r * 3.2) * p_in * 0.22;
+            let twist = exp(-r * 2.8) * p_in * 1.45;
+            let cs = cos(twist); let sn = sin(twist);
+            let rp = mat2x2<f32>(vec2<f32>(cs, sn), vec2<f32>(-sn, cs)) * p * (1.0 + pull);
+            uv = clamp(rp / vec2<f32>(asp, 1.0) + 0.5, vec2<f32>(0.001), vec2<f32>(0.999));
+        } else {
+            let p_out = (prog - 0.52) / 0.48;
+            let ring_r = (1.0 - pow(1.0 - p_out, 2.4)) * 1.05;
+            let blast = exp(-abs(r - ring_r) * 18.0) * (1.0 - p_out) * 0.06;
+            uv = clamp(uv - dir * blast / vec2<f32>(asp, 1.0), vec2<f32>(0.001), vec2<f32>(0.999));
+        }
+    } else if (hid == 5) {
+        // Katana Slash: subtle screen-space split displacement across curved diagonal cut!
+        let fade = pow(1.0 - prog, 1.3);
+        let curve = (uv.y - 0.5) + (uv.x - 0.5) * 0.68 - 0.09 * sin((uv.x - 0.5) * 3.14159);
+        let side = select(-1.0, 1.0, curve >= 0.0);
+        let split_band = exp(-abs(curve) * 14.0) * fade * 0.022;
+        uv = clamp(uv + vec2<f32>(0.82, -0.56) * side * split_band, vec2<f32>(0.001), vec2<f32>(0.999));
+    }
+    return uv;
+}
+
+/// Renders true linear-HDR volumetric lighting, plasma, cryo FBM fog, refraction glows & bokeh for 13 visual Hypes!
+fn eval_gpu_hype_hdr(
+    uv: vec2<f32>,
+    asp: f32,
+    t: f32,
+    pulse: f32,
+    safe_strobe: f32,
+    hid: i32,
+    prog: f32,
+    env: f32,
+) -> vec3<f32> {
+    if (hid == 0 || env <= 0.01) {
+        return vec3<f32>(0.0);
+    }
+    let p = (uv - 0.5) * vec2<f32>(asp, 1.0);
+    let r = length(p);
+    var add_c = vec3<f32>(0.0);
+
+    if (hid == 1) {
+        // Triple Chromatic HDR Shockwave Rings
+        let ease1 = 1.0 - pow(1.0 - prog, 2.3);
+        let ease2 = 1.0 - pow(1.0 - clamp((prog - 0.12) / 0.88, 0.0, 1.0), 2.3);
+        let ease3 = 1.0 - pow(1.0 - clamp((prog - 0.24) / 0.76, 0.0, 1.0), 2.3);
+        let f1 = pow(1.0 - prog, 1.15);
+        let ring1 = exp(-abs(r - ease1 * 0.92) * 34.0) * f1;
+        let ring2 = exp(-abs(r - ease2 * 0.78) * 38.0) * f1 * 0.85;
+        let ring3 = exp(-abs(r - ease3 * 0.64) * 42.0) * f1 * 0.72;
+        let halo = exp(-abs(r - ease1 * 0.92) * 9.5) * f1 * 0.28;
+        add_c += u.accent_col.rgb * (ring1 * 1.45 + halo)
+            + vec3<f32>(1.0, 0.98, 0.95) * (ring2 * 1.15)
+            + u.accent2_col.rgb * (ring3 * 1.25);
+    } else if (hid == 2) {
+        // Singularity Black Hole Accretion Disk -> Supernova Anamorphic Flare
+        if (prog < 0.52) {
+            let pin = prog / 0.52;
+            let rad = mix(0.28, 0.055, pin);
+            let ring = exp(-abs(r - rad) * 46.0) * pin;
+            let corona = exp(-abs(r - rad) * 11.0) * pin * 0.45;
+            let ang = atan2(p.y, p.x);
+            let spiral = pow(0.5 + 0.5 * sin(ang * 6.0 + r * 18.0 - t * 9.0), 3.0) * exp(-r * 3.8) * pin;
+            add_c += mix(u.accent2_col.rgb, vec3<f32>(1.0), 0.45) * (ring * 1.8 + corona)
+                + u.accent_col.rgb * spiral * 0.75;
+        } else {
+            let pout = (prog - 0.52) / 0.48;
+            let fade = pow(1.0 - pout, 1.3);
+            let ring_r = (1.0 - pow(1.0 - pout, 2.2)) * 1.05;
+            let ring = exp(-abs(r - ring_r) * 28.0) * fade;
+            let flare_h = exp(-abs(p.y) * 42.0) * exp(-abs(p.x) * 2.2) * fade;
+            let core = exp(-r * 7.5) * fade;
+            add_c += vec3<f32>(1.0, 0.96, 0.92) * (core * 1.8 + flare_h * 1.55)
+                + mix(u.accent_col.rgb, u.accent2_col.rgb, 0.5) * (ring * 1.65);
+        }
+    } else if (hid == 3) {
+        // 16-Beam Mainstage Overhead Volumetric HDR Laser Array
+        let fade = (1.0 - prog * 0.65) * env;
+        let lp = vec2<f32>((uv.x - 0.5) * asp, uv.y);
+        for (var i: i32 = 0; i < 12; i = i + 1) {
+            let fi = f32(i);
+            let side = select(1.0, -1.0, i < 6);
+            let local_i = (fi - 6.0 * floor(fi / 6.0)) - 2.5;
+            let origin = vec2<f32>(side * 0.34 * asp, 0.0);
+            let sway = sin(t * 2.6 + fi * 0.55) * 0.22;
+            let ang = 1.5707963 - side * 0.14 + local_i * 0.19 + sway;
+            let dvec = vec2<f32>(cos(ang), sin(ang));
+            let rel = lp - origin;
+            let along = dot(rel, dvec);
+            let perp = abs(rel.x * dvec.y - rel.y * dvec.x);
+            let mask = step(0.0, along);
+            let bw = 0.0022 + 0.0014 * pulse;
+            let core = exp(-perp / bw) * mask;
+            let halo = exp(-perp / (bw * 9.5)) * 0.24 * mask;
+            let atten = exp(-along * 0.52);
+            let col = select(u.accent2_col.rgb, u.accent_col.rgb, (i % 2) == 0);
+            add_c += (col * halo + mix(col, vec3<f32>(1.0), 0.65) * core * 0.95) * atten;
+        }
+        add_c *= fade * (0.85 + 0.35 * pulse);
+    } else if (hid == 4) {
+        // Pressurized Mainstage Cryo CO2 Fog Plumes (True Procedural FBM Volumetric Mist!)
+        let y_up = 1.0 - uv.y;
+        for (var s: i32 = 0; s < 2; s = s + 1) {
+            let sx = select(0.76, 0.24, s == 0);
+            let dx = (uv.x - sx) * asp;
+            let cone_w = 0.035 + y_up * 0.24;
+            let radial = exp(-(dx * dx) / max(cone_w * cone_w, 0.001));
+            let height_fade = smoothstep(0.0, 0.08, y_up) * (1.0 - smoothstep(0.45, 0.96, y_up));
+            let turb = hype_fbm(vec2<f32>(dx * 7.5, y_up * 5.5 - t * 4.8));
+            let mist = radial * height_fade * (0.45 + 0.85 * turb);
+            let nozzle_glow = exp(-length(vec2<f32>(dx, y_up)) * 12.0) * 0.9;
+            add_c += mix(vec3<f32>(0.55, 0.85, 1.0), vec3<f32>(0.96, 0.99, 1.0), turb) * (mist * 0.92 + nozzle_glow);
+        }
+        add_c *= env;
+    } else if (hid == 5) {
+        // Anime Iaido Curved HDR Plasma Katana Slash + Chromatic Rim + Spark Trail
+        let fade = pow(1.0 - prog, 0.85);
+        let sweep = clamp(prog * 2.5, 0.0, 1.0);
+        let curve = (uv.y - 0.5) + (uv.x - 0.5) * 0.68 - 0.09 * sin((uv.x - 0.5) * 3.14159);
+        let tip_mask = smoothstep(sweep + 0.04, sweep - 0.04, uv.x);
+        let core = exp(-abs(curve) * 140.0) * tip_mask;
+        let sheath = exp(-abs(curve) * 24.0) * tip_mask;
+        let bloom = exp(-abs(curve) * 7.5) * tip_mask * 0.35;
+        let tip_pos = vec2<f32>(sweep, 0.5 - (sweep - 0.5) * 0.68 + 0.09 * sin((sweep - 0.5) * 3.14159));
+        let tip_flare = exp(-length((uv - tip_pos) * vec2<f32>(asp, 1.0)) * 16.0) * (1.0 - prog * 0.6);
+        add_c += (vec3<f32>(1.0, 0.98, 1.0) * (core * 2.2 + tip_flare * 1.4)
+            + u.accent_col.rgb * (sheath * 1.25)
+            + u.accent2_col.rgb * bloom) * fade;
+    } else if (hid == 6) {
+        // Procedural Branching HDR Plasma Lightning Strike + Sky Illumination
+        let fade = pow(1.0 - prog, 0.8);
+        let sky_flash = exp(-prog * 14.0) * select(0.55, 0.22, safe_strobe > 0.5);
+        add_c += vec3<f32>(0.55, 0.82, 1.0) * sky_flash * (1.0 - uv.y * 0.7);
+        for (var b: i32 = 0; b < 2; b = b + 1) {
+            let bx = select(0.62, 0.38, b == 0);
+            let jag = (hype_fbm(vec2<f32>(uv.y * 9.5, t * 4.0 + f32(b) * 7.3)) - 0.5) * 0.16;
+            let dist = abs(uv.x - (bx + jag));
+            let bolt_core = exp(-dist * 175.0);
+            let bolt_halo = exp(-dist * 24.0) * 0.55;
+            let bolt_aura = exp(-dist * 7.0) * 0.18;
+            add_c += (vec3<f32>(0.96, 0.98, 1.0) * bolt_core * 2.2
+                + vec3<f32>(0.28, 0.72, 1.0) * (bolt_halo + bolt_aura)) * fade;
+        }
+    } else if (hid == 8) {
+        // 4-Pod Stadium Tungsten Blinder Array (Respects safe_strobe <= 2.75 Hz!)
+        let hz = select(8.5, 2.75, safe_strobe > 0.5);
+        let duty = select(0.42, 0.28, safe_strobe > 0.5);
+        let ph = fract(t * hz);
+        if (ph < duty) {
+            let p_env = pow(1.0 - ph / duty, 0.55);
+            let warm = vec3<f32>(1.0, 0.92, 0.76);
+            for (var k: i32 = 0; k < 4; k = k + 1) {
+                let bx = 0.17 + f32(k) * 0.22;
+                let d = (uv - vec2<f32>(bx, 0.12)) * vec2<f32>(asp, 1.0);
+                let dist = length(d);
+                let bulb = exp(-dist * 8.5);
+                let anam = exp(-abs(d.y) * 34.0) * exp(-abs(d.x) * 3.0) * 0.75;
+                add_c += warm * (bulb * 1.1 + anam);
+            }
+            add_c *= p_env * select(0.85, 0.52, safe_strobe > 0.5);
+        }
+    } else if (hid == 9) {
+        // Anime Manga HDR Warp Speedlines
+        let ang = atan2(p.y, p.x);
+        let ray_id = floor((ang + 3.14159265) * 14.0);
+        let rnd = hash11(ray_id + floor(t * 12.0) * 0.13);
+        let streak = pow(max(0.0, sin((ang + t * 0.4) * 28.0 + rnd * 6.28)), 6.0);
+        let radial = smoothstep(0.24, 0.78, r);
+        let col = mix(vec3<f32>(0.92, 0.97, 1.0), u.accent_col.rgb, step(0.65, rnd));
+        add_c += col * streak * radial * (0.75 + 0.45 * pulse) * env;
+    } else if (hid == 12) {
+        // Glowing HDR Wind-Swept Sakura Petals & Soft Bokeh
+        let fade = (1.0 - prog * prog) * env;
+        for (var i: i32 = 0; i < 16; i = i + 1) {
+            let fi = f32(i);
+            let h1 = hash11(fi * 17.3 + 1.1);
+            let h2 = hash11(fi * 31.7 + 4.2);
+            let px = fract(h1 + prog * (0.75 + h2 * 0.45) + sin(t * 2.2 + fi) * 0.02);
+            let py = fract(h2 + prog * 0.35 + cos(t * 2.6 + fi) * 0.025);
+            let d = (uv - vec2<f32>(px, py)) * vec2<f32>(asp, 1.0);
+            let rot = t * 2.4 + fi * 1.7;
+            let cs = cos(rot); let sn = sin(rot);
+            let rd = vec2<f32>(d.x * cs - d.y * sn, (d.x * sn + d.y * cs) * 2.1);
+            let glow = exp(-length(rd) * (42.0 + h1 * 22.0));
+            let col = mix(vec3<f32>(1.0, 0.56, 0.78), vec3<f32>(1.0, 0.90, 0.96), h2);
+            add_c += col * glow * 0.95;
+        }
+        add_c *= fade;
+    } else if (hid == 13) {
+        // Radiant Festival Gold/Cyan/White Spark & Confetti Bokeh Rain
+        let fade = (1.0 - prog * prog) * env;
+        for (var i: i32 = 0; i < 18; i = i + 1) {
+            let fi = f32(i);
+            let h1 = hash11(fi * 23.1 + 2.7);
+            let h2 = hash11(fi * 41.9 + 6.3);
+            let px = fract(h1 + sin(t * 3.1 + fi) * 0.03);
+            let py = fract(h2 + prog * (0.85 + h1 * 0.55));
+            let d = (uv - vec2<f32>(px, py)) * vec2<f32>(asp, 1.0);
+            let glint = 0.55 + 0.45 * abs(sin(t * 8.0 + fi * 2.1));
+            let spark = exp(-length(d) * (54.0 + h2 * 24.0)) * glint;
+            let col = select(
+                select(u.accent_col.rgb, u.accent2_col.rgb, (i % 3) == 1),
+                vec3<f32>(1.0, 0.86, 0.38),
+                (i % 3) == 0,
+            );
+            add_c += col * spark * 1.35;
+        }
+        add_c *= fade;
+    }
+    return add_c;
+}
+
+/// Evaluates stackable GPU HDR atmosphere Hypes (`RaveSiren`, `DomainDarken`, `Encore`, `CinemaFreeze`).
+fn eval_gpu_hype_atmo(uv: vec2<f32>, asp: f32, t: f32, pulse: f32, flags_f: f32) -> vec4<f32> {
+    let flags = i32(flags_f + 0.5);
+    if (flags == 0) {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+    let p = (uv - 0.5) * vec2<f32>(asp, 1.0);
+    let r = length(p);
+    var add_c = vec3<f32>(0.0);
+    var dim_mult = 1.0;
+
+    // Bit 2 (4): Rave Siren — Smooth Volumetric Rotating Crimson & Electric Cyan Searchlights!
+    if ((flags & 4) != 0) {
+        let sweep = sin(t * 2.8);
+        let red_i = 0.35 + max(sweep, 0.0) * 0.65;
+        let blue_i = 0.35 + max(-sweep, 0.0) * 0.65;
+        let lp = vec2<f32>((uv.x - 0.5) * asp, uv.y);
+
+        let o_l = vec2<f32>(-0.46 * asp, 0.0);
+        let a_l = 1.12 + sin(t * 2.3) * 0.44;
+        let dl = vec2<f32>(cos(a_l), sin(a_l));
+        let rl = lp - o_l;
+        let along_l = max(dot(rl, dl), 0.0);
+        let perp_l = abs(rl.x * dl.y - rl.y * dl.x);
+        let cone_l = exp(-perp_l / (0.04 + along_l * 0.22)) * exp(-along_l * 0.55) * step(0.0, dot(rl, dl));
+        let fix_l = exp(-length(rl) * 14.0);
+
+        let o_r = vec2<f32>(0.46 * asp, 0.0);
+        let a_r = 2.02 - sin(t * 2.3 + 0.6) * 0.44;
+        let dr = vec2<f32>(cos(a_r), sin(a_r));
+        let rr = lp - o_r;
+        let along_r = max(dot(rr, dr), 0.0);
+        let perp_r = abs(rr.x * dr.y - rr.y * dr.x);
+        let cone_r = exp(-perp_r / (0.04 + along_r * 0.22)) * exp(-along_r * 0.55) * step(0.0, dot(rr, dr));
+        let fix_r = exp(-length(rr) * 14.0);
+
+        add_c += vec3<f32>(1.0, 0.14, 0.28) * (cone_l * 0.72 + fix_l * 1.1) * red_i
+            + vec3<f32>(0.0, 0.78, 1.0) * (cone_r * 0.72 + fix_r * 1.1) * blue_i;
+    }
+
+    // Bit 1 (2): Domain Expansion — Deep Crimson Cursed Vignette + Glowing Rotating Sacred Seal!
+    if ((flags & 2) != 0) {
+        dim_mult *= mix(1.0, 0.42, smoothstep(0.32, 0.85, r));
+        let seal_r = 0.40 + 0.03 * pulse;
+        let ang = atan2(p.y, p.x);
+        let ring_o = exp(-abs(r - seal_r) * 48.0);
+        let ring_i = exp(-abs(r - seal_r * 0.78) * 56.0);
+        let hex1 = cos(floor(0.5 + (ang + t * 0.45) / 1.0471975) * 1.0471975 - (ang + t * 0.45)) * r;
+        let hex2 = cos(floor(0.5 + (ang - t * 0.45 + 0.5236) / 1.0471975) * 1.0471975 - (ang - t * 0.45 + 0.5236)) * r;
+        let seal_lines = exp(-abs(hex1 - seal_r * 0.82) * 58.0) + exp(-abs(hex2 - seal_r * 0.82) * 58.0);
+        let crimson = vec3<f32>(0.95, 0.12, 0.36);
+        add_c += crimson * (ring_o * 1.15 + ring_i * 0.75 + seal_lines * 0.85);
+    }
+
+    // Bit 3 (8): Encore — Warm Golden Volumetric Concert Curtain Beams
+    if ((flags & 8) != 0) {
+        let lp = vec2<f32>((uv.x - 0.5) * asp, uv.y);
+        let gold = vec3<f32>(1.0, 0.80, 0.34);
+        for (var k: i32 = 0; k < 4; k = k + 1) {
+            let ox = (-0.33 + f32(k) * 0.22) * asp;
+            let a = 1.5707963 + sin(t * 1.1 + f32(k) * 1.4) * 0.14;
+            let d = vec2<f32>(cos(a), sin(a));
+            let rel = lp - vec2<f32>(ox, 0.0);
+            let along = max(dot(rel, d), 0.0);
+            let perp = abs(rel.x * d.y - rel.y * d.x);
+            let beam = exp(-perp / (0.03 + along * 0.16)) * exp(-along * 0.65);
+            add_c += gold * beam * 0.38;
+        }
+    }
+
+    // Bit 0 (1): Cinema 21:9 Pre-Drop Letterbox Bars + Soft Crimson-Gold Edge Bloom
+    if ((flags & 1) != 0) {
+        let bar = 0.132;
+        let edge_d = min(abs(uv.y - bar), abs(uv.y - (1.0 - bar)));
+        let rim = exp(-edge_d * 140.0) * (0.95 + 0.55 * pulse);
+        add_c += vec3<f32>(0.95, 0.38, 0.24) * rim;
+        if (uv.y < bar || uv.y > 1.0 - bar) {
+            dim_mult = 0.02;
+            add_c *= 0.15;
+        }
+    }
+
+    return vec4<f32>(add_c, dim_mult);
+}
+
 fn finish_grade(ldr_in: vec3<f32>, uv: vec2<f32>, asp: f32, beat: f32, drop: f32) -> vec3<f32> {
     var g = sqrt(max(ldr_in, vec3<f32>(0.0)));
     g = mix(g, g * g * (3.0 - 2.0 * g), 0.44);
@@ -753,6 +1102,16 @@ fn fs_main(@location(0) tex_uv: vec2<f32>) -> @location(0) vec4<f32> {
         uv = clamp(uv + d_tan * slice_side * split_shift / vec2<f32>(asp, 1.0), vec2<f32>(0.001), vec2<f32>(0.999));
     }
 
+    // Apply GPU HDR Hype refractive UV warps (Shockwave, Singularity Black Hole, Katana Slice)
+    let h0_id = i32(u.hype_slot.x + 0.5);
+    let h0_prog = u.hype_slot.y;
+    let h0_env = u.hype_extra.x;
+    let h1_id = i32(u.hype_slot.z + 0.5);
+    let h1_prog = u.hype_slot.w;
+    let h1_env = u.hype_extra.y;
+    uv = apply_hype_uv_warp(uv, asp, h0_id, h0_prog, h0_env);
+    uv = apply_hype_uv_warp(uv, asp, h1_id, h1_prog, h1_env);
+
     let cdir = uv - 0.5;
     let peak_kick = max(0.0, kick - 0.52);
     var ca = ((0.0010 + 0.010 * drop) * inten + (0.0032 * peak_kick + 0.0025 * pulse) * bg_b) * chroma_p;
@@ -850,6 +1209,12 @@ fn fs_main(@location(0) tex_uv: vec2<f32>) -> @location(0) vec4<f32> {
     if (drop_flash_boost > 0.01) {
         hdr *= 1.0 + drop_flash_boost * 0.35 * mix(1.0, 0.6, safe_strobe);
     }
+
+    // True GPU HDR Visual Hype Layer (Volumetric Lasers, Cryo FBM, Rave Searchlights, Katana, Lightning, Domain, Cinema 21:9)
+    hdr += eval_gpu_hype_hdr(tex_uv, asp, u_time, pulse, safe_strobe, h0_id, h0_prog, h0_env);
+    hdr += eval_gpu_hype_hdr(tex_uv, asp, u_time, pulse, safe_strobe, h1_id, h1_prog, h1_env);
+    let atmo_hype = eval_gpu_hype_atmo(tex_uv, asp, u_time, pulse, u.hype_extra.z);
+    hdr = hdr * atmo_hype.w + atmo_hype.rgb;
 
     // Apply intensity & Hue Shift in linear HDR space
     hdr = hue_rotate(hdr * raw_inten, hue_rad);

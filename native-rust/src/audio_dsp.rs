@@ -1280,7 +1280,7 @@ impl DspProcessor {
                     frame_max_db = db_comp;
                 }
             }
-            let target_headroom = (frame_max_db + 1.0).clamp(-18.0, 4.0);
+            let target_headroom = (frame_max_db + 0.8).clamp(-38.0, 4.0);
             let hr_tau = if target_headroom > self.spec_headroom_db {
                 0.12
             } else {
@@ -1289,14 +1289,14 @@ impl DspProcessor {
             self.spec_headroom_db = ema(self.spec_headroom_db, target_headroom, dt_f32, hr_tau);
         }
 
-        let dyn_range_db = 38.0_f32;
+        let dyn_range_db = 40.0_f32;
         let floor_db = self.spec_headroom_db - dyn_range_db;
         for i in 0..64 {
             let gated = if silent {
                 0.0_f32
             } else {
                 let norm = clamp01((raw_band_db[i] - floor_db) / dyn_range_db);
-                clamp01((norm - 0.08) / 0.92).powf(1.65)
+                clamp01((norm - 0.07) / 0.93).powf(1.42)
             };
 
             let tau_spec = if gated > self.spectrum64[i] {
