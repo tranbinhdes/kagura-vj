@@ -413,6 +413,9 @@ pub struct KaguraDiskProfile {
     pub audio_prefs: AudioPreferences,
     #[serde(default)]
     pub ai_config: AiEngineConfig,
+    /// Tracks the last app version whose "What's New" modal the user acknowledged (auto-opens once on upgrade).
+    #[serde(default)]
+    pub last_seen_app_version: String,
 }
 
 impl Default for KaguraDiskProfile {
@@ -428,6 +431,7 @@ impl Default for KaguraDiskProfile {
             active_scene_preset_id: None,
             audio_prefs: AudioPreferences::default(),
             ai_config: AiEngineConfig::default(),
+            last_seen_app_version: String::new(),
         }
     }
 }

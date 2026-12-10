@@ -85,6 +85,117 @@ use crate::video_exporter::{
     VideoExporterManager,
 };
 
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+const GITHUB_RELEASES_API: &str = "https://api.github.com/repos/tranbinhdes/kagura-vj/releases/latest";
+const GITHUB_RELEASES_PAGE: &str = "https://github.com/tranbinhdes/kagura-vj/releases";
+
+#[derive(Debug, Clone)]
+struct ReleaseUpdateInfo {
+    version: String,
+    html_url: String,
+    notes: String,
+}
+
+#[derive(Debug, Clone)]
+enum UpdateCheckState {
+    Checking,
+    UpToDate,
+    UpdateAvailable(ReleaseUpdateInfo),
+    Offline,
+}
+
+fn parse_semver_tuple(raw: &str) -> (u32, u32, u32) {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    let mut parts = trimmed.split(['.', '-', '+']);
+    let major = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    let minor = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    let patch = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    (major, minor, patch)
+}
+
+fn spawn_github_update_check(tx: Sender<UpdateCheckState>) {
+    let _ = thread::Builder::new()
+        .name("kagura-update-check".to_owned())
+        .spawn(move || {
+            let mut cmd = std::process::Command::new("curl");
+            cmd.args([
+                "-sS",
+                "-L",
+                "-m",
+                "5",
+                "-H",
+                "Accept: application/vnd.github+json",
+                "-H",
+                &format!("User-Agent: kagura-vj-native/{APP_VERSION}"),
+                GITHUB_RELEASES_API,
+            ]);
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            let Ok(out) = cmd.output() else {
+                let _ = tx.send(UpdateCheckState::Offline);
+                return;
+            };
+            if !out.status.success() {
+                let _ = tx.send(UpdateCheckState::Offline);
+                return;
+            }
+            let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+                let _ = tx.send(UpdateCheckState::Offline);
+                return;
+            };
+            let Some(tag) = v.get("tag_name").and_then(|x| x.as_str()) else {
+                let _ = tx.send(UpdateCheckState::UpToDate);
+                return;
+            };
+            let remote_ver = parse_semver_tuple(tag);
+            let local_ver = parse_semver_tuple(APP_VERSION);
+            if remote_ver > local_ver {
+                let html_url = v
+                    .get("html_url")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or(GITHUB_RELEASES_PAGE)
+                    .to_owned();
+                let notes = v
+                    .get("body")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned();
+                let _ = tx.send(UpdateCheckState::UpdateAvailable(ReleaseUpdateInfo {
+                    version: tag.trim_start_matches(['v', 'V']).to_owned(),
+                    html_url,
+                    notes,
+                }));
+            } else {
+                let _ = tx.send(UpdateCheckState::UpToDate);
+            }
+        });
+}
+
+fn open_external_url(url: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
 struct NonRepeatDeck {
     rng_state: u64,
     shader_bags: HashMap<String, Vec<usize>>,
@@ -668,6 +779,10 @@ struct KaguraNativeApp {
     active_tab: ControlTab,
     about_open: bool,
     about_tab: AboutTab,
+    whats_new_open: bool,
+    update_state: UpdateCheckState,
+    update_rx: Receiver<UpdateCheckState>,
+    update_tx: Sender<UpdateCheckState>,
     fx_filter_open: bool,
     fx_filter_tab: u8, // 0=Shaders, 1=Transitions, 2=PostFX, 3=OverlayFX, 4=DropFX, 5=HypePads
     fx_filter_search: String,
@@ -722,6 +837,7 @@ struct KaguraNativeApp {
 
     // Non-Repeating Shuffle-Bag + Archetype History Deck & Minimum Visual Hold Guard
     deck: NonRepeatDeck,
+    shader_history: Vec<usize>,
     hold_guard: VisualHoldGuard,
     pending_mood_shader_sync: bool,
     manual_shader_pause_bars: u32,
@@ -751,6 +867,9 @@ struct KaguraNativeApp {
     audit_capture_dir: Option<PathBuf>,
     audit_step: usize,
     audit_frames_in_step: u32,
+    // Optional deterministic What's New modal screenshot (`--capture-whats-new <png>`)
+    capture_whats_new_path: Option<PathBuf>,
+    capture_whats_new_frames: u32,
 
     // Timing, AE Timewarp & 64-Band Drum/Bass Envelope
     start_time: Instant,
@@ -959,6 +1078,15 @@ impl KaguraNativeApp {
         }
 
         let now = Instant::now();
+        let audit_capture_dir = parse_audit_capture_dir();
+        let capture_whats_new_path = parse_capture_whats_new_path();
+        let whats_new_open = capture_whats_new_path.is_some()
+            || (audit_capture_dir.is_none() && profile.last_seen_app_version != APP_VERSION);
+        let (update_tx, update_rx) = mpsc::channel::<UpdateCheckState>();
+        if audit_capture_dir.is_none() && capture_whats_new_path.is_none() {
+            spawn_github_update_check(update_tx.clone());
+        }
+
         Self {
             store,
             profile,
@@ -983,6 +1111,14 @@ impl KaguraNativeApp {
             active_tab: ControlTab::Scenes,
             about_open: false,
             about_tab: AboutTab::Overview,
+            whats_new_open,
+            update_state: if capture_whats_new_path.is_some() {
+                UpdateCheckState::UpToDate
+            } else {
+                UpdateCheckState::Checking
+            },
+            update_rx,
+            update_tx,
             fx_filter_open: false,
             fx_filter_tab: 0,
             fx_filter_search: String::new(),
@@ -1024,6 +1160,7 @@ impl KaguraNativeApp {
             hype_runtime: HypeRuntime::default(),
             drop_override_until: None,
             deck,
+            shader_history: Vec::with_capacity(64),
             hold_guard: VisualHoldGuard::new(),
             pending_mood_shader_sync: false,
             manual_shader_pause_bars: 0,
@@ -1045,9 +1182,11 @@ impl KaguraNativeApp {
             blackout: false,
             blackout_alpha: 0.0,
             blackout_fade_mode: false,
-            audit_capture_dir: parse_audit_capture_dir(),
+            audit_capture_dir,
             audit_step: 0,
             audit_frames_in_step: 0,
+            capture_whats_new_path,
+            capture_whats_new_frames: 0,
             start_time: now,
             last_frame: now,
             audio_time: 0.0,
@@ -1630,6 +1769,11 @@ impl KaguraNativeApp {
     }
 
     fn update_envelopes_and_choreography(&mut self, dsp: &DspFrame, dt: f32, now: Instant) {
+        // Drain async GitHub release update check result
+        while let Ok(st) = self.update_rx.try_recv() {
+            self.update_state = st;
+        }
+
         // Drain async AI worker messages
         while let Ok(ev) = self.ai_rx.try_recv() {
             match ev {
@@ -2107,21 +2251,111 @@ impl KaguraNativeApp {
         }
     }
 
-    fn handle_global_hotkeys(&mut self, ctx: &egui::Context, now: Instant) {
+    fn step_next_visual(&mut self, now: Instant) {
+        let prev = self.selected_shader_idx;
+        let mood_id = self.current_mood_id().to_owned();
+        let next_sh = self.draw_next_shader_from_bag(&mood_id);
+        if next_sh != prev {
+            if self.shader_history.len() >= 64 {
+                self.shader_history.remove(0);
+            }
+            self.shader_history.push(prev);
+            self.manual_shader_pause_bars = 8;
+            self.profile.active_scene_preset_id = None;
+            self.switch_shader_with_transition(next_sh, now);
+        }
+    }
+
+    fn step_prev_visual(&mut self, now: Instant) {
+        let target = if let Some(prev) = self.shader_history.pop() {
+            prev
+        } else {
+            let mood_id = self.current_mood_id().to_owned();
+            let fx_f = &self.profile.stage.fx_filter;
+            let pool: Vec<usize> = self
+                .catalog
+                .shaders
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| {
+                    NonRepeatDeck::shader_matches_filter(s, &mood_id, self.shader_filter)
+                        && fx_f.is_shader_enabled(&s.id)
+                })
+                .map(|(i, _)| i)
+                .collect();
+            if pool.len() <= 1 {
+                return;
+            }
+            let pos = pool.iter().position(|&i| i == self.selected_shader_idx).unwrap_or(0);
+            pool[(pos + pool.len() - 1) % pool.len()]
+        };
+        if target != self.selected_shader_idx {
+            self.manual_shader_pause_bars = 8;
+            self.profile.active_scene_preset_id = None;
+            self.switch_shader_with_transition(target, now);
+        }
+    }
+
+    fn step_transition_preset(&mut self, delta: isize) {
+        if !self.profile.stage.fx_filter.enable_transitions || self.transitions.is_empty() {
+            return;
+        }
+        let fx_f = &self.profile.stage.fx_filter;
+        let pool: Vec<usize> = self
+            .transitions
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| fx_f.is_transition_enabled(&t.id))
+            .map(|(i, _)| i)
+            .collect();
+        if pool.is_empty() {
+            return;
+        }
+        let cur_pos = pool.iter().position(|&i| i == self.selected_transition_idx).unwrap_or(0) as isize;
+        let n = pool.len() as isize;
+        let next_pos = (cur_pos + delta).rem_euclid(n) as usize;
+        let pick = pool[next_pos];
+        self.selected_transition_idx = pick;
+        self.profile.stage.transition_id = self.transitions[pick].id.clone();
+        self.profile.stage.ai_transition = false;
+    }
+
+    fn handle_global_hotkeys(&mut self, ctx: &egui::Context, now: Instant, is_stage_viewport: bool) {
         // F11 & Esc always work even when an input box has focus
         if ctx.input(|i| i.key_pressed(egui::Key::F11)) {
-            self.toggle_stage_fullscreen();
+            if is_stage_viewport {
+                self.stage_fullscreen = !self.stage_fullscreen;
+                self.stage_fs_sync_frames = 5;
+            } else {
+                self.toggle_stage_fullscreen();
+            }
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            if self.about_open {
+            if is_stage_viewport {
+                if self.stage_fullscreen {
+                    self.stage_fullscreen = false;
+                    self.stage_fs_sync_frames = 5;
+                } else if !self.hype_runtime.active.is_empty() {
+                    self.hype_runtime.clear_all();
+                } else {
+                    self.close_stage_window();
+                    return;
+                }
+            } else if self.whats_new_open {
+                self.dismiss_whats_new();
+            } else if self.about_open {
                 self.about_open = false;
+            } else if self.fx_filter_open {
+                self.fx_filter_open = false;
+            } else if self.video_export_open {
+                self.video_export_open = false;
             } else if !self.hype_runtime.active.is_empty() {
                 self.hype_runtime.clear_all();
             }
         }
 
         // CRITICAL `isTyping` Guard: never fire stage hotkeys while DJ is typing text/search/shoutout!
-        if ctx.wants_keyboard_input() {
+        if !is_stage_viewport && ctx.wants_keyboard_input() {
             return;
         }
 
@@ -2145,6 +2379,32 @@ impl KaguraNativeApp {
                 return;
             }
 
+            // -> / N : Next Visual   |   <- / Shift+N : Previous Visual (works in Control AND F11 Stage!)
+            if i.key_pressed(egui::Key::ArrowRight) || (!i.modifiers.shift && i.key_pressed(egui::Key::N)) {
+                self.step_next_visual(now);
+            }
+            if i.key_pressed(egui::Key::ArrowLeft) || (i.modifiers.shift && i.key_pressed(egui::Key::N)) {
+                self.step_prev_visual(now);
+            }
+
+            // Up / Down : Cycle Transition preset
+            if i.key_pressed(egui::Key::ArrowUp) {
+                self.step_transition_preset(-1);
+            }
+            if i.key_pressed(egui::Key::ArrowDown) {
+                self.step_transition_preset(1);
+            }
+
+            // Enter -> Instant Test Drop Climax
+            if i.key_pressed(egui::Key::Enter) {
+                self.trigger_drop_climax(now);
+            }
+
+            // Backspace -> Clear all active Crowd Hype effects (handy in F11 without exiting fullscreen!)
+            if i.key_pressed(egui::Key::Backspace) {
+                self.hype_runtime.clear_all();
+            }
+
             // Space -> Instant Main Text / Logo toggle
             if i.key_pressed(egui::Key::Space) {
                 self.profile.stage.overlay_enabled = !self.profile.stage.overlay_enabled;
@@ -2154,6 +2414,20 @@ impl KaguraNativeApp {
             if i.key_pressed(egui::Key::B) {
                 self.blackout_fade_mode = i.modifiers.shift;
                 self.blackout = !self.blackout;
+            }
+
+            // M -> Cycle Next Mood (1..6)
+            if i.key_pressed(egui::Key::M) && !self.catalog.moods.is_empty() {
+                let next_m = (self.selected_mood_idx + 1) % self.catalog.moods.len();
+                self.select_mood(next_m, true, now);
+            }
+
+            // V -> Toggle Video VJ Deck on/off
+            if i.key_pressed(egui::Key::V) && !self.video_deck.clips.is_empty() {
+                self.profile.stage.video_deck.enabled = !self.profile.stage.video_deck.enabled;
+                if self.profile.stage.video_deck.enabled && !self.video_deck.is_playing() {
+                    self.video_deck.play_clip_cue(self.video_deck.active_clip_idx, 0, now);
+                }
             }
 
             // 1..6 -> Switch 6 Stage Moods
@@ -2246,9 +2520,12 @@ impl KaguraNativeApp {
                             }
                         }
                         HypeTriggerKind::Hold => {
-                            let down = i.key_down(spec.egui_key);
-                            if down || self.hype_runtime.is_active(spec.id) {
-                                self.hype_runtime.set_hold_state(spec, Some(down), None, now);
+                            // Only let the focused viewport drive Hold release so Control & Stage never fight!
+                            if i.focused {
+                                let down = i.key_down(spec.egui_key);
+                                if down || self.hype_runtime.is_active(spec.id) {
+                                    self.hype_runtime.set_hold_state(spec, Some(down), None, now);
+                                }
                             }
                         }
                     }
@@ -2504,6 +2781,28 @@ impl KaguraNativeApp {
                             .clicked()
                         {
                             self.about_open = true;
+                        }
+                        ui.label(egui::RichText::new("·").size(10.5).color(COL_INK_MUTED));
+                        let (wn_txt, wn_col) = match &self.update_state {
+                            UpdateCheckState::UpdateAvailable(info) => (
+                                format!("⬆ {} v{}", tr(lang, "Có bản mới", "Update"), info.version),
+                                COL_POSITIVE,
+                            ),
+                            _ => (tr(lang, "Có gì mới", "What's New").to_owned(), COL_INK_SEC),
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(egui::RichText::new(wn_txt).size(10.8).strong().color(wn_col))
+                                    .frame(false),
+                            )
+                            .on_hover_text(tr(
+                                lang,
+                                "Xem các tính năng mới & kiểm tra cập nhật KAGURA VJ",
+                                "View What's New highlights & check for updates",
+                            ))
+                            .clicked()
+                        {
+                            self.whats_new_open = true;
                         }
                         ui.label(egui::RichText::new("·").size(10.5).color(COL_INK_MUTED));
                         let off_cnt = self.profile.stage.fx_filter.total_disabled_items()
@@ -4954,8 +5253,8 @@ impl KaguraNativeApp {
                 AboutTab::Overview => {
                     ui.label(tr(
                         lang,
-                        "KAGURA VJ v3.2.1 là hệ thống trình diễn thị giác thời gian thực 100% Native Rust + wgpu (DirectX 12 / Vulkan / Metal, 0% WebView2) dành cho DJ, lễ hội âm nhạc và màn hình LED sân khấu.",
-                        "KAGURA VJ v3.2.1 is a 100% Native Rust + wgpu (DirectX 12 / Vulkan / Metal, 0% WebView2) real-time visual performance engine built for DJs, festivals, and LED stage walls.",
+                        "KAGURA VJ v3.3.0 là hệ thống trình diễn thị giác thời gian thực 100% Native Rust + wgpu (DirectX 12 / Vulkan / Metal, 0% WebView2) dành cho DJ, lễ hội âm nhạc và màn hình LED sân khấu.",
+                        "KAGURA VJ v3.3.0 is a 100% Native Rust + wgpu (DirectX 12 / Vulkan / Metal, 0% WebView2) real-time visual performance engine built for DJs, festivals, and LED stage walls.",
                     ));
                     ui.separator();
                     ui.label("• 268 Shader Native GPU độc bản (238 cảnh gốc + 30 World-Tour Master) · 27 Bảng màu.");
@@ -4979,12 +5278,15 @@ impl KaguraNativeApp {
                 }
                 AboutTab::Shortcuts => {
                     for (k, desc) in [
-                        ("F11 / Double-Click Stage", tr(lang, "Bật / tắt toàn màn hình không viền cho cửa sổ Stage", "Toggle borderless fullscreen on Stage window")),
+                        ("→ / N  |  ← / Shift+N", tr(lang, "Chuyển Visual kế tiếp / Quay lại Visual trước (dùng được cả khi F11)", "Switch Next / Previous Visual (works in F11 Stage too)")),
+                        ("↑ / ↓", tr(lang, "Đổi nhanh hiệu ứng chuyển cảnh (Transition) trước / sau", "Cycle Previous / Next Transition effect")),
+                        ("Enter", tr(lang, "Kích hoạt bùng nổ Drop Climax ngay lập tức", "Trigger instant Drop Climax burst")),
+                        ("F11 / Double-Click Stage", tr(lang, "Bật / tắt toàn màn hình không viền (mọi phím tắt hoạt động cả khi F11)", "Toggle borderless fullscreen (all hotkeys work in F11)")),
                         ("Space", tr(lang, "Ẩn / hiện nhanh Chữ & Logo chính", "Toggle Main Text / Logo overlay")),
                         ("B / Shift+B", tr(lang, "Tắt hình sân khấu tức thì / Mờ dần mượt", "Instant Blackout / Smooth Fade Blackout")),
-                        ("1 – 6", tr(lang, "Chuyển nhanh 6 Mood sân khấu", "Switch 6 Stage Moods")),
-                        ("Q–T · Y–P · A–G · H–;", tr(lang, "Kích hoạt ma trận 20 Pad Crowd Hype", "Trigger 20 Crowd Hype performance pads")),
-                        ("P / X / \\ / [ ]", tr(lang, "Đổi Bảng màu (P) · Post-FX (X) · FX Chữ (\\) · Preset Chữ ([ ])", "Cycle Palette (P) · Post-FX (X) · Text FX (\\) · Preset ([ ])")),
+                        ("1 – 6  |  M", tr(lang, "Chuyển nhanh 6 Mood sân khấu / Đổi Mood kế tiếp (M)", "Switch 6 Stage Moods / Next Mood (M)")),
+                        ("Q–T · Y–P · A–G · H–;", tr(lang, "20 Pad Crowd Hype (Backspace để xóa nhanh Hype)", "20 Crowd Hype pads (Backspace to clear)")),
+                        ("C / X / \\ / [ ] / V", tr(lang, "Màu (C) · Post-FX (X) · FX Chữ (\\) · Preset Chữ ([ ]) · Video VJ (V)", "Palette (C) · Post-FX (X) · Text FX (\\) · Preset ([ ]) · Video VJ (V)")),
                         ("Alt + 1..5", tr(lang, "Chuyển nhanh 5 Tab điều khiển", "Switch between the 5 Control Tabs")),
                     ] {
                         ui.horizontal(|ui| {
@@ -5606,6 +5908,292 @@ impl KaguraNativeApp {
         }
     }
 
+    fn dismiss_whats_new(&mut self) {
+        self.whats_new_open = false;
+        if self.profile.last_seen_app_version != APP_VERSION {
+            self.profile.last_seen_app_version = APP_VERSION.to_owned();
+            self.store.save_if_changed_async(&self.profile);
+        }
+    }
+
+    fn render_whats_new_modal(&mut self, ctx: &egui::Context) {
+        if !self.whats_new_open {
+            return;
+        }
+        let lang = self.lang();
+        let mut open = self.whats_new_open;
+
+        egui::Window::new(format!(
+            "{} — KAGURA VJ v{APP_VERSION}",
+            tr(lang, "Có gì mới", "What's New")
+        ))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .fixed_size([660.0, 510.0])
+        .frame(
+            egui::Frame::window(&ctx.style())
+                .fill(egui::Color32::from_rgb(19, 21, 26))
+                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(56, 60, 74)))
+                .corner_radius(12.0)
+                .inner_margin(egui::Margin::same(16)),
+        )
+        .show(ctx, |ui| {
+            ui.spacing_mut().item_spacing.y = 10.0;
+
+            // 1) Hero Header: Emblem + Version + Update Status Pill
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                paint_app_logo_badge(ui, Some(&self.app_logo_texture), 36.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("KAGURA VJ v{APP_VERSION}"))
+                                .size(17.0)
+                                .strong()
+                                .color(egui::Color32::WHITE),
+                        );
+                        egui::Frame::NONE
+                            .fill(egui::Color32::from_rgba_unmultiplied(10, 132, 255, 38))
+                            .stroke(egui::Stroke::new(1.0_f32, COL_ACCENT))
+                            .corner_radius(5.0)
+                            .inner_margin(egui::Margin::symmetric(6, 2))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(tr(lang, "MỚI CẬP NHẬT", "NEW RELEASE"))
+                                        .size(10.0)
+                                        .strong()
+                                        .color(COL_ACCENT),
+                                );
+                            });
+                    });
+                    ui.label(
+                        egui::RichText::new(tr(
+                            lang,
+                            "100% Native Rust GPU Engine · 60 FPS Zero-Stutter · Xuất Video 4K · Bộ lọc FX",
+                            "100% Native Rust GPU Engine · 60 FPS Zero-Stutter · 4K Video Export · FX Filter",
+                        ))
+                        .size(11.3)
+                        .color(COL_INK_SEC),
+                    );
+                });
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (st_txt, st_col) = match &self.update_state {
+                        UpdateCheckState::Checking => (
+                            tr(lang, "● Đang kiểm tra...", "● Checking...").to_owned(),
+                            COL_INK_MUTED,
+                        ),
+                        UpdateCheckState::UpToDate => (
+                            tr(lang, "● Đã là bản mới nhất", "● Up to date").to_owned(),
+                            COL_POSITIVE,
+                        ),
+                        UpdateCheckState::UpdateAvailable(info) => (
+                            format!("▲ {} v{}", tr(lang, "Có bản mới", "New version"), info.version),
+                            COL_POSITIVE,
+                        ),
+                        UpdateCheckState::Offline => (
+                            tr(lang, "● Chế độ Offline", "● Offline mode").to_owned(),
+                            COL_INK_MUTED,
+                        ),
+                    };
+                    ui.label(egui::RichText::new(st_txt).size(11.0).strong().color(st_col));
+                });
+            });
+
+            // 2) Optional GitHub Release Update Banner (when a newer version is published!)
+            if let UpdateCheckState::UpdateAvailable(info) = self.update_state.clone() {
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgba_unmultiplied(48, 209, 88, 22))
+                    .stroke(egui::Stroke::new(1.0_f32, COL_POSITIVE))
+                    .corner_radius(8.0)
+                    .inner_margin(egui::Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "⬆ {}: v{}",
+                                        tr(lang, "Đã có phiên bản mới trên GitHub", "New GitHub Release available"),
+                                        info.version
+                                    ))
+                                    .size(12.2)
+                                    .strong()
+                                    .color(COL_POSITIVE),
+                                );
+                                if !info.notes.is_empty() {
+                                    let preview: String = info.notes.chars().take(160).collect();
+                                    ui.label(egui::RichText::new(preview).size(10.8).color(COL_INK_SEC));
+                                }
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if seg_btn_sized(
+                                    ui,
+                                    [148.0, 26.0],
+                                    true,
+                                    tr(lang, "Tải bản cập nhật", "Download update"),
+                                    "",
+                                ) {
+                                    open_external_url(&info.html_url);
+                                }
+                            });
+                        });
+                    });
+            }
+
+            // 3) Full v3.0.0 -> v3.3.0 Pure Rust Native Era Highlights (First Major What's New Rollup!)
+            let highlights: [(egui::Color32, &str, &str, &str, &str); 6] = [
+                (
+                    egui::Color32::from_rgb(255, 69, 58),
+                    "v3.3.0 · Xuất Video Ngoài lên tới 2K & 4K UHD (60 FPS + Âm thanh)",
+                    "v3.3.0 · External Video Export up to 2K & 4K UHD (60 FPS + Audio)",
+                    "Ghi hình trực tiếp luồng GPU sân khấu qua vòng đệm 3-slot bất đồng bộ (0ms chờ), hỗ trợ MP4 (H.264), WebM (VP9), MOV từ 720p đến 4K kèm tự động thu & ghép âm thanh WAV → AAC/Opus 192k và mở thẳng tệp trong Explorer.",
+                    "Capture live GPU stage output via 3-slot async readback ring (zero stalls) in MP4, WebM, or MOV from 720p to 4K UHD with automatic WAV → AAC/Opus 192k audio muxing and instant file reveal.",
+                ),
+                (
+                    COL_ACCENT,
+                    "v3.3.0 · Bộ lọc Hiệu ứng Visual & Phím tắt F11 100%",
+                    "v3.3.0 · Visual FX Filter & Full F11 Hotkey Parity",
+                    "Bật/tắt tự do từng lớp Visual và chi tiết toàn bộ 660 hiệu ứng (áp dụng cho cả Auto-Cycle & AI). Thêm phím tắt chuyển Visual tức thì (→/N, ←/Shift+N, ↑/↓, Enter Drop, M Mood) hoạt động đầy đủ ngay cả khi toàn màn hình F11.",
+                    "Toggle master layers and any of 660 effects (respected by Auto-Cycle & AI). Instant visual-switching hotkeys (→/N, ←/Shift+N, ↑/↓, Enter Drop, M Mood) now work seamlessly inside F11 fullscreen.",
+                ),
+                (
+                    COL_CYAN,
+                    "v3.3.0 · Khử khựng 60 FPS toàn diện & Tự kiểm tra cập nhật",
+                    "v3.3.0 · Zero-Stutter 60 FPS Overhaul & Update Checker",
+                    "Lượng tử hóa Font + Single-Mesh GPU Typography (xóa 100% khựng atlas theo nhịp beat), bộ định thời Win32 1 ms chống tụt 32 FPS, Auto-Save luồng nền, bảo vệ 11 shader nặng và tự kiểm tra bản mới từ GitHub Releases.",
+                    "Quantized FontId + Single-Mesh GPU Typography (zero beat-sync atlas stalls), Win32 1 ms timer pacing, background Auto-Save, heavy-shader scale guard, and non-blocking GitHub Releases update checker.",
+                ),
+                (
+                    COL_POSITIVE,
+                    "v3.2.0 – v3.2.1 · Discrete GPU Turbo & Chuyển cảnh Zero-Stutter",
+                    "v3.2.0 – v3.2.1 · Discrete GPU Turbo & Zero-Stutter Transitions",
+                    "Ưu tiên ép chạy GPU rời (NVIDIA Optimus / AMD), luồng nhanh Rgba8Unorm 2× cho iGPU, Preview FBO 432p và chụp ảnh đơn FBO B khi chuyển cảnh (giảm 50% tải GPU, mượt C2 quintic easing, không teleport).",
+                    "Discrete GPU priority (NVIDIA Optimus / AMD), 2× faster Rgba8Unorm path on iGPU, 432p preview FBO, and single-snapshot FBO B transitions (50% less GPU load, smooth C2 quintic easing).",
+                ),
+                (
+                    egui::Color32::from_rgb(191, 90, 242),
+                    "v3.1.0 – v3.1.3 · GPU HDR Hype Shaders, F11 Mượt & Phổ Âm 64 Băng",
+                    "v3.1.0 – v3.1.3 · GPU HDR Hype Shaders, Smooth F11 & 64-Band Spectrum",
+                    "13 hiệu ứng Hype HDR thuần GPU (0 clipart 2D phẳng), 7 chữ Hype 100% DJ kích hoạt thủ công, xóa deadlock VSync 2 cửa sổ khi F11, biên dịch shader bất đồng bộ, DRS tự điều chỉnh độ phân giải và phổ âm 64 băng sắc nét.",
+                    "13 pure-GPU HDR Hype shaders (zero flat 2D clipart), DJ-manual-only callout text, F11 dual-swapchain VSync deadlock fix, async shader prewarmer, hysteresis DRS, and sharpened 64-band spectrum.",
+                ),
+                (
+                    egui::Color32::from_rgb(255, 159, 10),
+                    "v3.0.0 · Nền tảng 100% Pure Native Rust + wgpu & Multi-Video VJ Deck",
+                    "v3.0.0 · 100% Pure Native Rust + wgpu & Multi-Video VJ Deck",
+                    "Gỡ bỏ hoàn toàn WebView2/Tauri sang 100% Native Rust GPU (DX12 / Vulkan / Metal) cho Windows, macOS & Linux. Bổ sung Multi-Video VJ Deck (5 chế độ hòa trộn, tự cắt cảnh theo Drop/Bar), chống lặp cảnh và VisualHoldGuard.",
+                    "Migrated off WebView2/Tauri to 100% Native Rust GPU (DX12 / Vulkan / Metal) across Windows, macOS & Linux. Added Multi-Video VJ Deck (5 blend modes, musical auto-cut), NonRepeatDeck & VisualHoldGuard.",
+                ),
+            ];
+
+            egui::ScrollArea::vertical()
+                .id_salt("kagura_whats_new_scroll")
+                .max_height(335.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    for (dot_col, title_vi, title_en, body_vi, body_en) in highlights {
+                        well_tray(ui, |ui| {
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 3.0;
+                                ui.horizontal(|ui| {
+                                    let (r, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                                    ui.painter().circle_filled(r.center(), 3.6, dot_col);
+                                    ui.label(
+                                        egui::RichText::new(tr(lang, title_vi, title_en))
+                                            .size(12.4)
+                                            .strong()
+                                            .color(egui::Color32::WHITE),
+                                    );
+                                });
+                                ui.label(
+                                    egui::RichText::new(tr(lang, body_vi, body_en))
+                                        .size(11.1)
+                                        .color(COL_INK_SEC),
+                                );
+                            });
+                        });
+                    }
+                });
+
+            // 4) Bottom Action Bar
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if seg_btn_sized(
+                    ui,
+                    [138.0, 28.0],
+                    false,
+                    tr(lang, "Kiểm tra cập nhật", "Check for updates"),
+                    "",
+                ) {
+                    self.update_state = UpdateCheckState::Checking;
+                    spawn_github_update_check(self.update_tx.clone());
+                }
+                if seg_btn_sized(
+                    ui,
+                    [126.0, 28.0],
+                    false,
+                    tr(lang, "Mở trang Releases", "GitHub Releases"),
+                    "",
+                ) {
+                    open_external_url(GITHUB_RELEASES_PAGE);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if seg_btn_sized(
+                        ui,
+                        [178.0, 28.0],
+                        true,
+                        tr(lang, "Bắt đầu trình diễn · Đóng", "Start Performing · Close"),
+                        "",
+                    ) {
+                        self.dismiss_whats_new();
+                    }
+                });
+            });
+        });
+
+        if !open {
+            self.dismiss_whats_new();
+        }
+    }
+
+    fn drive_optional_whats_new_capture(&mut self, ctx: &egui::Context) {
+        let Some(out_path) = self.capture_whats_new_path.clone() else {
+            return;
+        };
+        let mut captured_img: Option<Arc<egui::ColorImage>> = None;
+        ctx.input(|i| {
+            for ev in &i.events {
+                if let egui::Event::Screenshot { image, .. } = ev {
+                    captured_img = Some(Arc::clone(image));
+                }
+            }
+        });
+        if let Some(cimg) = captured_img {
+            if let Some(parent) = out_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let w = cimg.width() as u32;
+            let h = cimg.height() as u32;
+            let mut raw_rgba = Vec::with_capacity((w * h * 4) as usize);
+            for p in &cimg.pixels {
+                raw_rgba.extend_from_slice(&p.to_srgba_unmultiplied());
+            }
+            if let Some(img) = image::RgbaImage::from_raw(w, h, raw_rgba) {
+                let _ = img.save(&out_path);
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        self.capture_whats_new_frames += 1;
+        if self.capture_whats_new_frames == 16 {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+        }
+    }
+
     fn drive_optional_audit_screenshots(&mut self, ctx: &egui::Context) {
         let Some(out_dir) = self.audit_capture_dir.clone() else {
             return;
@@ -5698,7 +6286,7 @@ impl eframe::App for KaguraNativeApp {
 
         let dsp = self.dsp_sink.lock().clone();
         self.update_envelopes_and_choreography(&dsp, dt, now);
-        self.handle_global_hotkeys(ctx, now);
+        self.handle_global_hotkeys(ctx, now, false);
 
         // Unique frame token so Dual-FBO renders ONCE per frame across both Control Preview & Stage Output!
         let frame_id = next_gpu_frame_id();
@@ -5738,7 +6326,9 @@ impl eframe::App for KaguraNativeApp {
         self.render_about_modal(ctx);
         self.render_fx_filter_modal(ctx, now);
         self.render_video_export_modal(ctx);
+        self.render_whats_new_modal(ctx);
         self.drive_optional_audit_screenshots(ctx);
+        self.drive_optional_whats_new_capture(ctx);
 
         // Independent Multi-Monitor Stage Output Window (Zero WebView2, Zero Watermark, True Win32 F11 Borderless Fullscreen!)
         if self.stage_open {
@@ -5753,25 +6343,10 @@ impl eframe::App for KaguraNativeApp {
                     self.close_stage_window();
                     return;
                 }
-                if vctx.input(|i| i.key_pressed(egui::Key::F11)) {
-                    self.stage_fullscreen = !self.stage_fullscreen;
-                    self.stage_fs_sync_frames = 5;
-                }
-                if vctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                    if self.stage_fullscreen {
-                        self.stage_fullscreen = false;
-                        self.stage_fs_sync_frames = 5;
-                    } else {
-                        self.close_stage_window();
-                        return;
-                    }
-                }
-                if vctx.input(|i| i.key_pressed(egui::Key::B)) {
-                    self.blackout_fade_mode = false;
-                    self.blackout = !self.blackout;
-                }
-                if vctx.input(|i| i.key_pressed(egui::Key::Space)) {
-                    self.profile.stage.overlay_enabled = !self.profile.stage.overlay_enabled;
+                // Full 100% hotkey parity inside Stage / F11 Fullscreen window!
+                self.handle_global_hotkeys(vctx, now, true);
+                if !self.stage_open {
+                    return;
                 }
 
                 // Synchronize OS Borderless Fullscreen reliably across both Control F11/Button & Stage F11/Double-Click!
@@ -5957,6 +6532,16 @@ fn parse_audit_capture_dir() -> Option<PathBuf> {
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         if a == "--capture-5tabs" {
+            return args.next().map(PathBuf::from);
+        }
+    }
+    None
+}
+
+fn parse_capture_whats_new_path() -> Option<PathBuf> {
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        if a == "--capture-whats-new" {
             return args.next().map(PathBuf::from);
         }
     }
