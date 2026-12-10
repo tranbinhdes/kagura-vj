@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# KAGURA VJ v3.2.1 — Linux Native Rust + wgpu (Vulkan) Installer (Ubuntu/Debian/Fedora/Arch)
+# KAGURA VJ v3.3.1 — Linux Native Rust + wgpu (Vulkan) Installer (Ubuntu/Debian/Fedora/Arch)
 # Zero WebView, Zero WebKitGTK, Zero Node.js — 100% Pure Rust GPU Engine
 # Created by Trần Bình (© 2026 Trần Bình)
 # Usage:
@@ -23,7 +23,7 @@ for arg in "$@"; do
 done
 
 echo "================================================================"
-echo "  KAGURA VJ v3.2.1 — Linux Native Vulkan Installer (x86_64 / ARM64)"
+echo "  KAGURA VJ v3.3.1 — Linux Native Vulkan Installer (x86_64 / ARM64)"
 echo "  100% Pure Rust + wgpu · Zero WebKitGTK · Created by Trần Bình"
 if [[ "$WITH_LOCAL_AI" -eq 1 ]]; then
   echo "  Edition: FULL LOCAL AI (Ollama + Embedded Neural AI)"
@@ -55,7 +55,7 @@ elif [[ -f "${REPO_ROOT}/native-rust/Cargo.toml" ]]; then
     echo "[ERROR] Rust toolchain (cargo) not found. Install via: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"
     exit 1
   fi
-  echo "      Building Pure Rust KAGURA VJ v3.2.1 release binary..."
+  echo "      Building Pure Rust KAGURA VJ v3.3.1 release binary..."
   (cd "${REPO_ROOT}/native-rust" && cargo build --release)
   cp -f "${REPO_ROOT}/native-rust/target/release/kagura-vj-native" "${INSTALL_DIR}/kagura-vj-native"
   chmod +x "${INSTALL_DIR}/kagura-vj-native"
@@ -71,19 +71,19 @@ elif [[ -f "${SCRIPT_DIR}/app/icon.png" ]]; then
   cp -f "${SCRIPT_DIR}/app/icon.png" "${INSTALL_DIR}/icon.png"
 fi
 
-AI_BACKEND="embedded_neural"
-if [[ "$WITH_LOCAL_AI" -eq 1 ]]; then AI_BACKEND="ollama_local"; fi
-CFG_DIR="${XDG_DATA_HOME:-${HOME}/.local/share}/jp.kagura.vj"
+AI_BACKEND="EmbeddedNeural"
+if [[ "$WITH_LOCAL_AI" -eq 1 ]]; then AI_BACKEND="OllamaLocal"; fi
+CFG_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/kagura-vj"
 mkdir -p "$CFG_DIR"
 if [[ ! -f "${CFG_DIR}/kagura-settings.json" ]]; then
   cat > "${CFG_DIR}/kagura-settings.json" <<EOF
 {
   "version": 3,
-  "uiLang": "vi",
+  "uiLang": "Vi",
   "aiConfig": {
     "backend": "${AI_BACKEND}",
-    "autoFallback": true,
-    "profile": "melodic",
+    "profile": "Melodic",
+    "autoCoPilot": false,
     "ollamaModel": "${OLLAMA_MODEL}",
     "vramSaver": true
   }
@@ -105,6 +105,7 @@ Terminal=false
 Categories=AudioVideo;Audio;Video;Music;
 EOF
 chmod +x "${DESKTOP_DIR}/kagura-vj.desktop"
+command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$DESKTOP_DIR" 2>/dev/null || true
 
 # 4. Optional Local AI Ollama Setup
 if [[ "$WITH_LOCAL_AI" -eq 1 ]]; then
@@ -121,5 +122,6 @@ else
   echo "[3/4] Embedded Neural AI (0 MB VRAM) is ready 100% offline!"
 fi
 
-echo "[4/4] KAGURA VJ v3.2.1 installed successfully! Run 'kagura-vj' or launch from Applications."
-echo "      Tip: For system audio loopback on Linux, select your PipeWire/PulseAudio monitor source in Tab 5."
+echo "[4/4] KAGURA VJ v3.3.1 installed successfully! Run 'kagura-vj' or launch from Applications."
+echo "      Tip 1: For system audio loopback on Linux, select a PipeWire/PulseAudio .monitor source in Tab 5 (or pavucontrol)."
+echo "      Tip 2: For 4K video export & Video VJ Deck, ensure ffmpeg is installed (sudo apt install ffmpeg)."

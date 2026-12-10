@@ -417,6 +417,38 @@ fn run_mixset_worker(
                     )
                     .ok()
                 }
+                SampleFormat::I32 => {
+                    let mut scratch = Vec::<f32>::new();
+                    dev.build_output_stream(
+                        &config,
+                        move |data: &mut [i32], _| {
+                            scratch.resize(data.len(), 0.0);
+                            render_f32(&mut scratch);
+                            for (dst, &src) in data.iter_mut().zip(scratch.iter()) {
+                                *dst = (src.clamp(-1.0, 1.0) * i32::MAX as f32) as i32;
+                            }
+                        },
+                        err_fn,
+                        None,
+                    )
+                    .ok()
+                }
+                SampleFormat::F64 => {
+                    let mut scratch = Vec::<f32>::new();
+                    dev.build_output_stream(
+                        &config,
+                        move |data: &mut [f64], _| {
+                            scratch.resize(data.len(), 0.0);
+                            render_f32(&mut scratch);
+                            for (dst, &src) in data.iter_mut().zip(scratch.iter()) {
+                                *dst = f64::from(src);
+                            }
+                        },
+                        err_fn,
+                        None,
+                    )
+                    .ok()
+                }
                 _ => None,
             };
             if let Some(s) = &_stream_guard {

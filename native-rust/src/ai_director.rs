@@ -1191,9 +1191,25 @@ pub fn candidate_ollama_model_roots_in(exe_dir: Option<&Path>) -> Vec<PathBuf> {
         }
     }
 
-    let workstation_hub = PathBuf::from(WORKSTATION_OLLAMA_HUB);
-    if !roots.contains(&workstation_hub) {
-        roots.push(workstation_hub);
+    #[cfg(target_os = "windows")]
+    {
+        let workstation_hub = PathBuf::from(WORKSTATION_OLLAMA_HUB);
+        if !roots.contains(&workstation_hub) {
+            roots.push(workstation_hub);
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        for sys_ollama in [
+            "/usr/share/ollama/.ollama/models",
+            "/var/lib/ollama/.ollama/models",
+        ] {
+            let p = PathBuf::from(sys_ollama);
+            if p.is_dir() && !roots.contains(&p) {
+                roots.push(p);
+            }
+        }
     }
 
     if let Some(profile_dir) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))

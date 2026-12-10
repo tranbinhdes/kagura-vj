@@ -2414,14 +2414,15 @@ fn resolve_output_device(
 #[cfg(not(target_os = "windows"))]
 fn is_virtual_loopback_name(name: &str) -> bool {
     let lower = name.to_lowercase();
+    // Avoid false-matching Linux default ALSA `"pipewire"` / `"pulse"` microphone inputs;
+    // require explicit monitor / loopback / virtual cable device markers!
     lower.contains("blackhole")
         || lower.contains("loopback")
         || lower.contains("soundflower")
         || lower.contains("vb-cable")
         || lower.contains("monitor")
         || lower.contains("stereo mix")
-        || lower.contains("pipewire")
-        || lower.contains("pulse")
+        || lower.contains("what u hear")
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -2572,6 +2573,45 @@ fn build_capture_stream_from_config(
                         let mut sum = 0.0_f32;
                         for &s in frame {
                             sum += (f32::from(s) - 32_768.0) / 32_768.0;
+                        }
+                        ring.push_mono(sum * inv_ch);
+                    }
+                },
+                err_fn,
+                None,
+            )
+            .map_err(|e| AudioDspError::BuildStream(e.to_string()))?,
+        SampleFormat::I32 => device
+            .build_input_stream(
+                &config,
+                move |data: &[i32], _: &cpal::InputCallbackInfo| {
+                    let mut ring = capture.lock();
+                    ring.mark_callback();
+                    let inv_ch = 1.0 / (channels as f32);
+                    const INV_I32: f32 = 1.0 / 2_147_483_648.0;
+                    for frame in data.chunks_exact(channels) {
+                        let mut sum = 0.0_f32;
+                        for &s in frame {
+                            sum += (s as f32) * INV_I32;
+                        }
+                        ring.push_mono(sum * inv_ch);
+                    }
+                },
+                err_fn,
+                None,
+            )
+            .map_err(|e| AudioDspError::BuildStream(e.to_string()))?,
+        SampleFormat::F64 => device
+            .build_input_stream(
+                &config,
+                move |data: &[f64], _: &cpal::InputCallbackInfo| {
+                    let mut ring = capture.lock();
+                    ring.mark_callback();
+                    let inv_ch = 1.0 / (channels as f32);
+                    for frame in data.chunks_exact(channels) {
+                        let mut sum = 0.0_f32;
+                        for &s in frame {
+                            sum += s as f32;
                         }
                         ring.push_mono(sum * inv_ch);
                     }

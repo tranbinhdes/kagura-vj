@@ -817,14 +817,25 @@ fn resolve_settings_path() -> PathBuf {
                 return cand;
             }
             let dir_str = dir.to_string_lossy().to_lowercase();
-            // Avoid writing inside read-only OS install paths (Windows Program Files, macOS .app bundle, Linux /usr or /opt)
+            // Avoid writing inside read-only OS install paths (Windows Program Files, macOS .app / DMG / App Translocation,
+            // Linux /usr, /opt, AppImage /tmp/.mount_, Snap /snap/, Flatpak /app/)
             let is_system_bundle = dir_str.contains("program files")
                 || dir_str.contains(".app/contents/macos")
+                || dir_str.contains("apptranslocation")
+                || dir_str.starts_with("/volumes/")
+                || dir_str.starts_with("/tmp/.mount_")
+                || dir_str.starts_with("/snap/")
+                || dir_str.starts_with("/app/")
                 || dir_str.starts_with("/usr/")
                 || dir_str.starts_with("/opt/")
                 || dir_str.ends_with("/.local/bin");
             if !is_system_bundle {
-                return cand;
+                // Verify directory is actually writable before choosing portable mode
+                let probe = dir.join(".kagura_write_probe");
+                if fs::write(&probe, b"").is_ok() {
+                    let _ = fs::remove_file(&probe);
+                    return cand;
+                }
             }
         }
     }
@@ -845,16 +856,26 @@ fn resolve_settings_path() -> PathBuf {
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-            if !xdg.trim().is_empty() {
-                return PathBuf::from(xdg).join("jp.kagura.vj").join("kagura-settings.json");
+        // Backward compatibility: if legacy ~/.local/share/jp.kagura.vj/kagura-settings.json already exists, keep using it
+        if let Ok(home) = std::env::var("HOME") {
+            let legacy = PathBuf::from(&home)
+                .join(".local")
+                .join("share")
+                .join("jp.kagura.vj")
+                .join("kagura-settings.json");
+            if legacy.exists() {
+                return legacy;
+            }
+        }
+        if let Ok(xdg_cfg) = std::env::var("XDG_CONFIG_HOME") {
+            if !xdg_cfg.trim().is_empty() {
+                return PathBuf::from(xdg_cfg).join("kagura-vj").join("kagura-settings.json");
             }
         }
         if let Ok(home) = std::env::var("HOME") {
             return PathBuf::from(home)
-                .join(".local")
-                .join("share")
-                .join("jp.kagura.vj")
+                .join(".config")
+                .join("kagura-vj")
                 .join("kagura-settings.json");
         }
     }

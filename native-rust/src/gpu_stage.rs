@@ -2103,6 +2103,15 @@ impl KaguraGpuState {
                         let _ = SetThreadPriority(GetCurrentThread(), -1);
                     }
                 }
+                #[cfg(unix)]
+                {
+                    extern "C" {
+                        fn nice(inc: i32) -> i32;
+                    }
+                    unsafe {
+                        let _ = nice(10);
+                    }
+                }
                 let mut seen = HashSet::with_capacity(280);
                 let mut bg_iter = shaders.into_iter();
                 loop {

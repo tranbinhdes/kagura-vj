@@ -787,7 +787,16 @@ pub fn locate_media_tool(name: &str) -> Option<PathBuf> {
 
     #[cfg(target_os = "macos")]
     {
-        for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(res_dir) = exe.parent().and_then(|p| p.parent()).map(|p| p.join("Resources")) {
+                for cand in [res_dir.join(&bin_name), res_dir.join("bin").join(&bin_name)] {
+                    if cand.is_file() {
+                        return Some(cand);
+                    }
+                }
+            }
+        }
+        for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin", "/usr/bin"] {
             let cand = Path::new(dir).join(&bin_name);
             if cand.is_file() {
                 return Some(cand);
@@ -797,8 +806,19 @@ pub fn locate_media_tool(name: &str) -> Option<PathBuf> {
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        for dir in ["/usr/bin", "/usr/local/bin", "/snap/bin"] {
-            let cand = Path::new(dir).join(&bin_name);
+        let mut dirs: Vec<PathBuf> = vec![
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/usr/local/bin"),
+            PathBuf::from("/snap/bin"),
+            PathBuf::from("/app/bin"),
+            PathBuf::from("/home/linuxbrew/.linuxbrew/bin"),
+            PathBuf::from("/run/current-system/sw/bin"),
+        ];
+        if let Ok(home) = std::env::var("HOME") {
+            dirs.push(PathBuf::from(home).join(".local").join("bin"));
+        }
+        for dir in dirs {
+            let cand = dir.join(&bin_name);
             if cand.is_file() {
                 return Some(cand);
             }

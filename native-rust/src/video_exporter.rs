@@ -327,8 +327,34 @@ impl VideoExporterManager {
         if !trimmed.is_empty() {
             return PathBuf::from(trimmed);
         }
-        if let Ok(cwd) = std::env::current_dir() {
-            return cwd.join("exports");
+        // macOS .app bundles launch with CWD = `/` (read-only) -> default to ~/Movies/KaguraVJ!
+        #[cfg(target_os = "macos")]
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join("Movies").join("KaguraVJ");
+        }
+        // Linux .desktop launchers often launch with CWD = $HOME or /usr/bin -> default to ~/Videos/KaguraVJ!
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            if let Ok(xdg_vid) = std::env::var("XDG_VIDEOS_DIR") {
+                if !xdg_vid.trim().is_empty() {
+                    return PathBuf::from(xdg_vid).join("KaguraVJ");
+                }
+            }
+            if let Ok(home) = std::env::var("HOME") {
+                return PathBuf::from(home).join("Videos").join("KaguraVJ");
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if let Ok(cwd) = std::env::current_dir() {
+                let c_str = cwd.to_string_lossy().to_lowercase();
+                if !c_str.contains("program files") && !c_str.contains("\\windows\\") {
+                    return cwd.join("exports");
+                }
+            }
+            if let Ok(profile) = std::env::var("USERPROFILE") {
+                return PathBuf::from(profile).join("Videos").join("KaguraVJ");
+            }
         }
         PathBuf::from("exports")
     }
@@ -343,7 +369,7 @@ impl VideoExporterManager {
             return Err("Recording is already active".to_owned());
         }
         let Some(ffmpeg) = self.ffmpeg_path.clone() else {
-            let msg = "Không tìm thấy ffmpeg (cài ffmpeg hoặc đặt ffmpeg.exe vào D:\\AI-Rust-Hub\\tools\\ffmpeg\\bin hoặc cạnh file .exe)".to_owned();
+            let msg = ffmpeg_missing_hint(false).to_owned();
             *self.state.lock() = ExportState::Error(msg.clone());
             return Err(msg);
         };
@@ -801,9 +827,38 @@ fn normalize_windows_explorer_path(path: &Path) -> String {
     s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned()
 }
 
+/// OS-native FFmpeg installation hint (never shows Windows `D:\` paths on macOS or Linux!).
+pub const fn ffmpeg_missing_hint(is_en: bool) -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        if is_en {
+            "ffmpeg not found — install quickly via Homebrew: brew install ffmpeg"
+        } else {
+            "Chưa tìm thấy ffmpeg — cài nhanh bằng Homebrew: brew install ffmpeg"
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if is_en {
+            "ffmpeg not found — install via: sudo apt install ffmpeg (or dnf/pacman)"
+        } else {
+            "Chưa tìm thấy ffmpeg — cài nhanh bằng: sudo apt install ffmpeg (hoặc dnf/pacman)"
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if is_en {
+            "ffmpeg.exe not found (install ffmpeg or place next to executable)"
+        } else {
+            "Chưa tìm thấy ffmpeg.exe (đặt vào D:\\AI-Rust-Hub\\tools\\ffmpeg\\bin hoặc cạnh file .exe)"
+        }
+    }
+}
+
 /// Reveals the exported video file (or opens the export directory) in the OS file manager.
 /// Uses Windows `raw_arg("/select,\"<abs_path>\"")` with `\\?\` stripped so paths with spaces
-/// (e.g. `D:\Antigravity Project\...`) ALWAYS open the exact target folder instead of Documents/Home!
+/// ALWAYS open the exact target folder; uses `open -R` on macOS and D-Bus `FileManager1.ShowItems`
+/// (with `xdg-open` fallback) on Linux!
 pub fn reveal_in_file_manager(path: &Path) {
     #[cfg(target_os = "windows")]
     {
@@ -829,18 +884,44 @@ pub fn reveal_in_file_manager(path: &Path) {
         } else if path.is_dir() {
             let _ = Command::new("open").arg(path).spawn();
         } else if let Some(dir) = path.parent() {
+            let _ = fs::create_dir_all(dir);
             let _ = Command::new("open").arg(dir).spawn();
         }
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let target = if path.is_dir() {
-            Some(path)
+        if path.is_file() {
+            let abs = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            let uri = format!("file://{}", abs.display());
+            let dbus_ok = Command::new("dbus-send")
+                .args([
+                    "--session",
+                    "--dest=org.freedesktop.FileManager1",
+                    "--type=method_call",
+                    "/org/freedesktop/FileManager1",
+                    "org.freedesktop.FileManager1.ShowItems",
+                    &format!("array:string:{uri}"),
+                    "string:",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if !dbus_ok {
+                if let Some(dir) = abs.parent() {
+                    let _ = Command::new("xdg-open").arg(dir).spawn();
+                }
+            }
         } else {
-            path.parent()
-        };
-        if let Some(dir) = target {
-            let _ = Command::new("xdg-open").arg(dir).spawn();
+            let target = if path.is_dir() {
+                Some(path)
+            } else {
+                path.parent()
+            };
+            if let Some(dir) = target {
+                let _ = fs::create_dir_all(dir);
+                let _ = Command::new("xdg-open").arg(dir).spawn();
+            }
         }
     }
 }

@@ -81,8 +81,8 @@ use crate::ui_labels::{
 };
 use crate::video_deck::{VideoBlendMode, VideoDeckManager};
 use crate::video_exporter::{
-    reveal_in_file_manager, ExportState, VideoExportFormat, VideoExportQuality, VideoExportResolution,
-    VideoExporterManager,
+    ffmpeg_missing_hint, reveal_in_file_manager, ExportState, VideoExportFormat, VideoExportQuality,
+    VideoExportResolution, VideoExporterManager,
 };
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -135,15 +135,31 @@ fn spawn_github_update_check(tx: Sender<UpdateCheckState>) {
                 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
                 cmd.creation_flags(CREATE_NO_WINDOW);
             }
-            let Ok(out) = cmd.output() else {
-                let _ = tx.send(UpdateCheckState::Offline);
-                return;
+            let out = match cmd.output() {
+                Ok(o) if o.status.success() => o.stdout,
+                _ => {
+                    // Fallback to `wget -qO-` on minimal Linux distros without `curl`
+                    #[cfg(all(unix, not(target_os = "macos")))]
+                    {
+                        match std::process::Command::new("wget")
+                            .args(["-qO-", "--timeout=5", GITHUB_RELEASES_API])
+                            .output()
+                        {
+                            Ok(wo) if wo.status.success() => wo.stdout,
+                            _ => {
+                                let _ = tx.send(UpdateCheckState::Offline);
+                                return;
+                            }
+                        }
+                    }
+                    #[cfg(not(all(unix, not(target_os = "macos"))))]
+                    {
+                        let _ = tx.send(UpdateCheckState::Offline);
+                        return;
+                    }
+                }
             };
-            if !out.status.success() {
-                let _ = tx.send(UpdateCheckState::Offline);
-                return;
-            }
-            let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+            let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out) else {
                 let _ = tx.send(UpdateCheckState::Offline);
                 return;
             };
@@ -2321,11 +2337,17 @@ impl KaguraNativeApp {
     }
 
     fn handle_global_hotkeys(&mut self, ctx: &egui::Context, now: Instant, is_stage_viewport: bool) {
-        // F11 & Esc always work even when an input box has focus
-        if ctx.input(|i| i.key_pressed(egui::Key::F11)) {
+        // F11 (all OS) & Cmd+Ctrl+F / Cmd+Shift+F (macOS standard, since macOS binds F11 to Show Desktop!)
+        let fs_triggered = ctx.input(|i| {
+            i.key_pressed(egui::Key::F11)
+                || (i.modifiers.mac_cmd
+                    && (i.modifiers.ctrl || i.modifiers.shift)
+                    && i.key_pressed(egui::Key::F))
+        });
+        if fs_triggered {
             if is_stage_viewport {
                 self.stage_fullscreen = !self.stage_fullscreen;
-                self.stage_fs_sync_frames = 5;
+                self.stage_fs_sync_frames = if cfg!(target_os = "macos") { 1 } else { 5 };
             } else {
                 self.toggle_stage_fullscreen();
             }
@@ -2360,8 +2382,8 @@ impl KaguraNativeApp {
         }
 
         ctx.input(|i| {
-            // Alt + 1..5 -> Switch 5 Control Tabs
-            if i.modifiers.alt {
+            // Alt + 1..5 (Windows/Linux) or Cmd + 1..5 (macOS) -> Switch 5 Control Tabs
+            if i.modifiers.alt || i.modifiers.mac_cmd {
                 for (idx, key) in [
                     egui::Key::Num1,
                     egui::Key::Num2,
@@ -2767,7 +2789,7 @@ impl KaguraNativeApp {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        let ver_txt = "Kagura VJ v3.3.0 · Portable AI";
+                        let ver_txt = format!("Kagura VJ v{APP_VERSION} · Portable AI");
                         if ui
                             .add(
                                 egui::Button::new(egui::RichText::new(ver_txt).size(10.8).color(COL_INK_MUTED))
@@ -3396,13 +3418,9 @@ impl KaguraNativeApp {
                     // Row 3: Multi-Video Playlist & Cue Strip (or FFmpeg / empty hint)
                     if !self.video_deck.is_ffmpeg_available() {
                         ui.label(
-                            egui::RichText::new(tr(
-                                lang,
-                                "⚠ Cần FFmpeg để phát Video VJ (tự tìm trong PATH hoặc D:\\AI-Rust-Hub\\tools\\ffmpeg\\bin).",
-                                "⚠ FFmpeg required for Video VJ playback (auto-detected in PATH or portable bin/).",
-                            ))
-                            .size(10.8)
-                            .color(COL_DANGER_BRIGHT),
+                            egui::RichText::new(format!("⚠ {}", ffmpeg_missing_hint(lang == UiLang::En)))
+                                .size(10.8)
+                                .color(COL_DANGER_BRIGHT),
                         );
                     } else if self.video_deck.clips.is_empty() {
                         ui.label(
@@ -5651,14 +5669,10 @@ impl KaguraNativeApp {
                         );
                     } else {
                         ui.label(
-                            egui::RichText::new(tr(
-                                lang,
-                                "⚠ Chưa tìm thấy ffmpeg.exe (đặt vào D:\\AI-Rust-Hub\\tools\\ffmpeg\\bin hoặc cạnh file .exe)",
-                                "⚠ ffmpeg not found (install ffmpeg or place next to executable)",
-                            ))
-                            .size(11.2)
-                            .strong()
-                            .color(COL_DANGER_BRIGHT),
+                            egui::RichText::new(format!("⚠ {}", ffmpeg_missing_hint(is_en)))
+                                .size(11.2)
+                                .strong()
+                                .color(COL_DANGER_BRIGHT),
                         );
                     }
                 });
@@ -6349,18 +6363,23 @@ impl eframe::App for KaguraNativeApp {
                     return;
                 }
 
-                // Synchronize OS Borderless Fullscreen reliably across both Control F11/Button & Stage F11/Double-Click!
+                // Synchronize OS Borderless Fullscreen reliably across Windows, macOS Spaces & Linux!
                 let os_fs = vctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
                 if self.stage_fs_sync_frames > 0 || self.stage_applied_fullscreen != Some(self.stage_fullscreen) {
                     if self.stage_fullscreen {
-                        // Allow frame 0 of a brand-new Stage HWND to complete Win32 creation, then enter Borderless Fullscreen on frame 1..4!
-                        if !(self.stage_applied_fullscreen.is_none() && self.stage_fs_sync_frames >= 5) {
+                        // On Windows, allow frame 0 of a brand-new Stage HWND to finish Win32 creation;
+                        // on macOS, send Fullscreen(true) ONCE so Spaces animation never bounces!
+                        let skip_first_win32 = cfg!(target_os = "windows")
+                            && self.stage_applied_fullscreen.is_none()
+                            && self.stage_fs_sync_frames >= 5;
+                        if !skip_first_win32 {
                             vctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
                             vctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                             self.stage_applied_fullscreen = Some(true);
                         }
                     } else {
                         vctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                        #[cfg(not(target_os = "macos"))]
                         vctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
                         self.stage_applied_fullscreen = Some(false);
                     }
@@ -6474,17 +6493,23 @@ fn install_vietnamese_fonts(ctx: &egui::Context) {
     #[cfg(target_os = "macos")]
     let sans_candidates: &[&str] = &[
         "/System/Library/Fonts/Supplemental/Arial.ttf",
-        "/Library/Fonts/Arial.ttf",
         "/System/Library/Fonts/SFNS.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        "/Library/Fonts/Arial.ttf",
         "/System/Library/Fonts/Helvetica.ttc",
     ];
     #[cfg(all(unix, not(target_os = "macos")))]
     let sans_candidates: &[&str] = &[
         "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/google-noto-vf/NotoSans[wght].ttf",
+        "/usr/share/fonts/google-noto/NotoSans-Regular.ttf",
         "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
         "/usr/share/fonts/TTF/DejaVuSans.ttf",
         "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf",
     ];
 
     for path in sans_candidates {
@@ -6503,15 +6528,17 @@ fn install_vietnamese_fonts(ctx: &egui::Context) {
     let mono_candidates: &[&str] = &["C:\\Windows\\Fonts\\consola.ttf"];
     #[cfg(target_os = "macos")]
     let mono_candidates: &[&str] = &[
+        "/System/Library/Fonts/SFNSMono.ttf",
         "/System/Library/Fonts/Menlo.ttc",
         "/System/Library/Fonts/Supplemental/Courier New.ttf",
-        "/System/Library/Fonts/SFNSMono.ttf",
     ];
     #[cfg(all(unix, not(target_os = "macos")))]
     let mono_candidates: &[&str] = &[
         "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
         "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
         "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+        "/usr/share/fonts/liberation-mono/LiberationMono-Regular.ttf",
     ];
 
     for path in mono_candidates {
@@ -6622,7 +6649,7 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("KAGURA VJ v3.3.0 — Real-Time 60 FPS DJ/VJ Visual Engine")
+            .with_title(format!("KAGURA VJ v{APP_VERSION} — Real-Time 60 FPS DJ/VJ Visual Engine"))
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([1180.0, 760.0])
             .with_icon((*app_icon).clone()),
@@ -6634,7 +6661,7 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
     eframe::run_native(
-        "KAGURA VJ v3.3.0",
+        &format!("KAGURA VJ v{APP_VERSION}"),
         options,
         Box::new(|cc| Ok(Box::new(KaguraNativeApp::new(cc)))),
     )
