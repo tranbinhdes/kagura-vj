@@ -6,6 +6,7 @@ native-rust/target/
 *.dmg
 *.AppImage
 release-native/
+exports/
 
 # Local Runtime, Internal Agent Notes & Live Boards
 kagura-settings.json

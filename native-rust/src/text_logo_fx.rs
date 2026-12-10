@@ -323,39 +323,108 @@ fn paint_galley_tl(painter: &egui::Painter, tl: egui::Pos2, galley: &Arc<egui::G
     ));
 }
 
+/// Tessellates a pre-shaped `Galley` ONCE into a base `epaint::Mesh` (zero font-atlas re-rasterization
+/// when scaling smoothly on beats, drops, or ghost trails!).
+fn tessellate_galley_mesh(painter: &egui::Painter, galley: &Arc<egui::Galley>) -> egui::epaint::Mesh {
+    let ppp = painter.ctx().pixels_per_point();
+    let font_tex_size = painter.ctx().fonts(|f| f.font_image_size());
+    let mut tess = egui::epaint::Tessellator::new(
+        ppp,
+        egui::epaint::TessellationOptions::default(),
+        font_tex_size,
+        Vec::new(),
+    );
+    let mut mesh = egui::epaint::Mesh::default();
+    let shape = egui::epaint::TextShape::new(egui::Pos2::ZERO, Arc::clone(galley), egui::Color32::WHITE);
+    tess.tessellate_text(&shape, &mut mesh);
+    mesh
+}
+
+/// Stamps `base` glyph mesh into `out`, scaled around `half` by `scale`, positioned at `center`,
+/// and tinted with `color`.
 #[inline]
-fn paint_galley_centered(
+fn stamp_mesh_pass(
+    out: &mut egui::epaint::Mesh,
+    base: &egui::epaint::Mesh,
+    half: egui::Vec2,
+    center: egui::Pos2,
+    scale: f32,
+    color: egui::Color32,
+) {
+    if base.vertices.is_empty() || base.indices.is_empty() {
+        return;
+    }
+    let idx_offset = out.vertices.len() as u32;
+    out.vertices.reserve(base.vertices.len());
+    out.indices.reserve(base.indices.len());
+    for v in &base.vertices {
+        let rel = v.pos - half;
+        out.vertices.push(egui::epaint::Vertex {
+            pos: egui::pos2(center.x + rel.x * scale, center.y + rel.y * scale),
+            uv: v.uv,
+            color,
+        });
+    }
+    for &i in &base.indices {
+        out.indices.push(idx_offset + i);
+    }
+}
+
+#[inline]
+fn paint_galley_centered_scaled(
     painter: &egui::Painter,
     center: egui::Pos2,
     galley: &Arc<egui::Galley>,
     color: egui::Color32,
+    scale: f32,
 ) {
-    paint_galley_tl(painter, center - galley.size() * 0.5, galley, color);
+    if (scale - 1.0).abs() < 0.002 {
+        paint_galley_tl(painter, center - galley.size() * 0.5, galley, color);
+        return;
+    }
+    let base = tessellate_galley_mesh(painter, galley);
+    if base.vertices.is_empty() {
+        return;
+    }
+    let half = galley.size() * 0.5;
+    let mut out = egui::epaint::Mesh::with_texture(base.texture_id);
+    stamp_mesh_pass(&mut out, &base, half, center, scale, color);
+    painter.add(egui::Shape::mesh(out));
 }
 
-/// Paints a pre-shaped `Galley` with a tight glyph-hugging `#040610` contour + soft glyph drop shadow.
-/// ZERO background rectangles, ZERO dark plates, ZERO circles, and ZERO duplicate font shaping!
-fn paint_contour_galley(
+/// Paints a pre-shaped `Galley` with a tight glyph-hugging `#040610` contour + soft glyph drop shadow,
+/// scaled smoothly on GPU vertices (`scale`) and batched into **ONE single `epaint::Mesh`**!
+/// Eliminates 100% of per-beat font-atlas re-rasterization and cuts tessellation overhead by 14x.
+pub(crate) fn paint_contour_galley_scaled(
     painter: &egui::Painter,
     pos: egui::Pos2,
     galley: &Arc<egui::Galley>,
     fill: egui::Color32,
     rim_radius: f32,
     accent_rim: Option<egui::Color32>,
+    scale: f32,
 ) {
-    let base_tl = pos - galley.size() * 0.5;
+    let base = tessellate_galley_mesh(painter, galley);
+    if base.vertices.is_empty() {
+        return;
+    }
+    let half = galley.size() * 0.5;
     let shadow_soft = egui::Color32::from_rgba_unmultiplied(3, 5, 12, 168);
     let obsidian = egui::Color32::from_rgba_unmultiplied(4, 6, 15, 246);
+    let pass_count = if accent_rim.is_some() { 14 } else { 10 };
+    let mut out = egui::epaint::Mesh::with_texture(base.texture_id);
+    out.vertices.reserve(base.vertices.len() * pass_count);
+    out.indices.reserve(base.indices.len() * pass_count);
 
     // 1) Soft downward glyph drop-shadow (purely glyph-shaped!)
     let drop_y = (rim_radius * 1.45).clamp(1.5, 6.0);
-    paint_galley_tl(painter, base_tl + egui::vec2(0.0, drop_y), galley, shadow_soft);
+    stamp_mesh_pass(&mut out, &base, half, pos + egui::vec2(0.0, drop_y), scale, shadow_soft);
 
     // 2) Optional outer colored neon glyph rim
     if let Some(ac) = accent_rim {
         let nr = rim_radius * 1.42;
         for (dx, dy) in [(-nr, 0.0), (nr, 0.0), (0.0, -nr), (0.0, nr)] {
-            paint_galley_tl(painter, base_tl + egui::vec2(dx, dy), galley, ac);
+            stamp_mesh_pass(&mut out, &base, half, pos + egui::vec2(dx, dy), scale, ac);
         }
     }
 
@@ -371,15 +440,17 @@ fn paint_contour_galley(
         (-r_diag, r_diag),
         (r_diag, r_diag),
     ] {
-        paint_galley_tl(painter, base_tl + egui::vec2(dx, dy), galley, obsidian);
+        stamp_mesh_pass(&mut out, &base, half, pos + egui::vec2(dx, dy), scale, obsidian);
     }
 
     // 4) Crisp core fill
-    paint_galley_tl(painter, base_tl, galley, fill);
+    stamp_mesh_pass(&mut out, &base, half, pos, scale, fill);
+    painter.add(egui::Shape::mesh(out));
 }
 
 /// Paints crisp floating text with a tight glyph-hugging `#040610` contour + soft glyph drop shadow.
 /// ZERO background rectangles, ZERO dark plates, ZERO circles!
+#[allow(clippy::too_many_arguments)]
 fn paint_contour_glyph_run(
     painter: &egui::Painter,
     pos: egui::Pos2,
@@ -388,19 +459,21 @@ fn paint_contour_glyph_run(
     fill: egui::Color32,
     rim_radius: f32,
     accent_rim: Option<egui::Color32>,
+    scale: f32,
 ) {
     let galley = painter.layout_no_wrap(text.to_owned(), font.clone(), egui::Color32::WHITE);
-    paint_contour_galley(painter, pos, &galley, fill, rim_radius, accent_rim);
+    paint_contour_galley_scaled(painter, pos, &galley, fill, rim_radius, accent_rim, scale);
 }
 
 /// Measures & paints per-character typography so individual characters can ripple, bounce, track, or shimmer!
-/// Shapes each character ONCE and reuses the `Arc<egui::Galley>` across measurement and contour passes.
+/// Shapes each character ONCE at quantized `base_font_size` and GPU-scales vertices by `dyn_scale` (zero font-atlas thrash!).
 #[allow(clippy::too_many_arguments)]
 fn paint_per_char_typography(
     painter: &egui::Painter,
     center: egui::Pos2,
     text: &str,
-    font_size: f32,
+    base_font_size: f32,
+    dyn_scale: f32,
     rim_radius: f32,
     extra_tracking: f32,
     mut char_transform: impl FnMut(usize, usize) -> (egui::Vec2, egui::Color32, Option<egui::Color32>),
@@ -409,7 +482,7 @@ fn paint_per_char_typography(
     if chars.is_empty() {
         return;
     }
-    let font = egui::FontId::proportional(font_size);
+    let font = egui::FontId::proportional(base_font_size);
     let mut buf = [0u8; 4];
 
     // Measure true advance width AND cache each character's pre-shaped Galley in a single pass!
@@ -417,11 +490,11 @@ fn paint_per_char_typography(
     let mut total_w = 0.0_f32;
     for (idx, &ch) in chars.iter().enumerate() {
         let (w, maybe_galley) = if ch == ' ' {
-            (font_size * 0.30, None)
+            (base_font_size * 0.30 * dyn_scale, None)
         } else {
             let s = ch.encode_utf8(&mut buf);
             let galley = painter.layout_no_wrap(s.to_owned(), font.clone(), egui::Color32::WHITE);
-            let w = galley.size().x.max(font_size * 0.22);
+            let w = galley.size().x.max(base_font_size * 0.22) * dyn_scale;
             (w, Some(galley))
         };
         shaped.push((w, maybe_galley));
@@ -437,7 +510,15 @@ fn paint_per_char_typography(
         let char_center = egui::pos2(cursor_x + *cw * 0.5, center.y);
         if let Some(galley) = maybe_galley {
             let (offset, fill_col, rim_col) = char_transform(idx, total);
-            paint_contour_galley(painter, char_center + offset, galley, fill_col, rim_radius, rim_col);
+            paint_contour_galley_scaled(
+                painter,
+                char_center + offset,
+                galley,
+                fill_col,
+                rim_radius,
+                rim_col,
+                dyn_scale,
+            );
         }
         cursor_x += *cw + extra_tracking;
     }
@@ -455,11 +536,16 @@ pub fn paint_text_logo_overlay(painter: &egui::Painter, p: &TextLogoRenderParams
     let bass = if p.audio_reactive { p.bass } else { 0.0 };
     let kick_curve = punch.max(0.0).powf(1.25);
     let user_scale = if p.use_logo { p.logo_scale } else { p.text_scale };
-    let scale = (1.0 + kick_curve * 0.13 * pr.p0[2] + bass * 0.04) * user_scale.clamp(0.35, 2.5) * pr.p0[0];
+    let base_scale = user_scale.clamp(0.35, 2.5) * pr.p0[0];
+    let dyn_scale = (1.0 + kick_curve * 0.13 * pr.p0[2] + bass * 0.04).clamp(0.85, 1.45);
+    let scale = base_scale * dyn_scale;
 
     let t = p.time * pr.p0[1];
-    let main_size = (h * 0.112 * scale).clamp(14.0, 220.0);
-    let sub_size = (main_size * 0.34).clamp(9.0, 70.0);
+    // Quantize rasterized FontId to 4px buckets independent of audio bounce -> ZERO font-atlas thrashing!
+    let base_main_size = (((h * 0.112 * base_scale) / 4.0).round() * 4.0).clamp(16.0, 200.0);
+    let base_sub_size = (((base_main_size * 0.34) / 2.0).round() * 2.0).clamp(10.0, 68.0);
+    let main_size = (base_main_size * dyn_scale).clamp(14.0, 235.0);
+    let sub_size = (base_sub_size * dyn_scale).clamp(9.0, 76.0);
 
     let accent = pal_c32(p.palette, pr.p1[0] as usize);
     let accent2 = pal_c32(p.palette, ((pr.p1[0] as usize) % 4) + 1);
@@ -534,8 +620,8 @@ pub fn paint_text_logo_overlay(painter: &egui::Painter, p: &TextLogoRenderParams
     let sub_text = p.sub_text.trim();
     let has_sub = !sub_text.is_empty();
 
-    let font_main = egui::FontId::proportional(main_size);
-    let font_sub = egui::FontId::proportional(sub_size);
+    let font_main = egui::FontId::proportional(base_main_size);
+    let font_sub = egui::FontId::proportional(base_sub_size);
     let main_galley = painter.layout_no_wrap(dj_text.to_owned(), font_main.clone(), egui::Color32::WHITE);
     let main_pos = if has_sub {
         egui::pos2(c.x, c.y - sub_size * 0.44)
@@ -545,6 +631,18 @@ pub fn paint_text_logo_overlay(painter: &egui::Painter, p: &TextLogoRenderParams
     let sub_pos = egui::pos2(c.x, c.y + main_size * 0.56);
     let r_out = (main_size * 0.036 * pr.p1[1].clamp(0.8, 1.35)).clamp(1.6, 4.2);
     let variant = pr.p1[3].clamp(0.0, 1.0);
+    // Route all 21 TextFxKind renderers through GPU-scaled single-mesh typography (0 font-atlas thrashing!)
+    let paint_contour_galley = |p: &egui::Painter,
+                                pos: egui::Pos2,
+                                g: &Arc<egui::Galley>,
+                                fill: egui::Color32,
+                                r: f32,
+                                rim: Option<egui::Color32>| {
+        paint_contour_galley_scaled(p, pos, g, fill, r, rim, dyn_scale);
+    };
+    let paint_galley_centered = |p: &egui::Painter, pos: egui::Pos2, g: &Arc<egui::Galley>, col: egui::Color32| {
+        paint_galley_centered_scaled(p, pos, g, col, dyn_scale);
+    };
 
     match pr.kind {
         TextFxKind::PureStudioType => {
@@ -656,22 +754,21 @@ pub fn paint_text_logo_overlay(painter: &egui::Painter, p: &TextLogoRenderParams
             .into_iter()
             .enumerate()
             {
-                let g_font = egui::FontId::proportional((main_size * mult).clamp(10.0, 250.0));
                 let col = if idx == 2 {
                     accent.gamma_multiply((0.28 + kick_curve * 0.25) * alpha)
                 } else {
                     accent2.gamma_multiply((0.20 + idx as f32 * 0.08) * alpha)
                 };
-                painter.text(main_pos, egui::Align2::CENTER_CENTER, dj_text, g_font, col);
+                paint_galley_centered_scaled(painter, main_pos, &main_galley, col, dyn_scale * mult);
             }
-            paint_contour_galley(painter, main_pos, &main_galley, egui::Color32::WHITE, r_out, None);
+            paint_contour_galley_scaled(painter, main_pos, &main_galley, egui::Color32::WHITE, r_out, None, dyn_scale);
         }
 
         TextFxKind::CharacterWave => {
             let amp = main_size * (0.075 + variant * 0.03 + kick_curve * 0.075) * fx_amt;
             let freq = 0.48 + variant * 0.45;
             let track = main_size * (0.035 + variant * 0.02);
-            paint_per_char_typography(painter, main_pos, dj_text, main_size, r_out, track, |idx, _| {
+            paint_per_char_typography(painter, main_pos, dj_text, base_main_size, dyn_scale, r_out, track, |idx, _| {
                 let ph = t * 3.1 + idx as f32 * freq;
                 let wy = ph.sin() * amp;
                 let wx = if variant > 0.55 { ph.cos() * amp * 0.22 } else { 0.0 };
@@ -689,7 +786,7 @@ pub fn paint_text_logo_overlay(painter: &egui::Painter, p: &TextLogoRenderParams
             } else {
                 None
             };
-            paint_per_char_typography(painter, main_pos, dj_text, main_size, r_out, track, |_, _| {
+            paint_per_char_typography(painter, main_pos, dj_text, base_main_size, dyn_scale, r_out, track, |_, _| {
                 (egui::Vec2::ZERO, egui::Color32::WHITE, char_rim)
             });
         }
@@ -866,7 +963,7 @@ pub fn paint_text_logo_overlay(painter: &egui::Painter, p: &TextLogoRenderParams
                 raw_sweep
             };
             let track = main_size * 0.035;
-            paint_per_char_typography(painter, main_pos, dj_text, main_size, r_out, track, |idx, total| {
+            paint_per_char_typography(painter, main_pos, dj_text, base_main_size, dyn_scale, r_out, track, |idx, total| {
                 let norm = idx as f32 / (total.max(1) as f32);
                 let dist = ((norm - sweep_pos + 1.5).fract() - 0.5).abs();
                 let lit = (1.0 - dist * 4.2).clamp(0.0, 1.0);
@@ -936,7 +1033,7 @@ pub fn paint_text_logo_overlay(painter: &egui::Painter, p: &TextLogoRenderParams
             let phase = (t * (4.2 + variant * 1.2)).sin();
             let track = main_size * (0.038 + variant * 0.015);
             let mod_n = if variant > 0.6 { 3usize } else { 2usize };
-            paint_per_char_typography(painter, main_pos, dj_text, main_size, r_out, track, |idx, _| {
+            paint_per_char_typography(painter, main_pos, dj_text, base_main_size, dyn_scale, r_out, track, |idx, _| {
                 let sign = match idx % mod_n {
                     0 => 1.0,
                     1 => -1.0,
@@ -996,6 +1093,7 @@ pub fn paint_text_logo_overlay(painter: &egui::Painter, p: &TextLogoRenderParams
             egui::Color32::from_rgb(232, 237, 248),
             sub_r,
             None,
+            dyn_scale,
         );
     }
 }

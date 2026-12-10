@@ -12,7 +12,7 @@
 param(
     [string]$ProjectRoot = '',
     [string]$ReleaseBin = '',
-    [string]$Version = '3.2.1'
+    [string]$Version = '3.3.0'
 )
 
 $ErrorActionPreference = 'Stop'

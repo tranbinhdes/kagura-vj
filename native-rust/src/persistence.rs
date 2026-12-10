@@ -10,9 +10,12 @@
 //!    or live FPS telemetry; skips disk writes if the serialized JSON fingerprint has not changed.
 
 use std::collections::hash_map::DefaultHasher;
+use std::collections::HashSet;
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
+use std::sync::mpsc::{self, SyncSender};
+use std::thread;
 
 use serde::{Deserialize, Serialize};
 
@@ -20,6 +23,107 @@ use crate::ai_director::AiEngineConfig;
 use crate::gpu_stage::StageAtmosphereMode;
 use crate::ui_labels::UiLang;
 use crate::video_deck::VideoDeckSettings;
+use crate::video_exporter::VideoExportSettings;
+
+/// User-controlled visual effect enable/disable filter (Master Layer switches + per-effect pool filter).
+/// Empty `disabled_*` sets mean ALL effects are enabled (100% backward compatible with existing profiles).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EffectVisibilityFilter {
+    #[serde(default = "default_true")]
+    pub enable_transitions: bool,
+    #[serde(default = "default_true")]
+    pub enable_post_fx: bool,
+    #[serde(default = "default_true")]
+    pub enable_drop_impacts: bool,
+    #[serde(default = "default_true")]
+    pub enable_hype_fx: bool,
+    #[serde(default = "default_true")]
+    pub enable_beat_bounce: bool,
+    #[serde(default)]
+    pub disabled_shaders: HashSet<String>,
+    #[serde(default)]
+    pub disabled_transitions: HashSet<String>,
+    #[serde(default)]
+    pub disabled_post_fx: HashSet<String>,
+    #[serde(default)]
+    pub disabled_overlay_fx: HashSet<String>,
+    #[serde(default)]
+    pub disabled_drop_impacts: HashSet<String>,
+    #[serde(default)]
+    pub disabled_hypes: HashSet<String>,
+}
+
+impl Default for EffectVisibilityFilter {
+    fn default() -> Self {
+        Self {
+            enable_transitions: true,
+            enable_post_fx: true,
+            enable_drop_impacts: true,
+            enable_hype_fx: true,
+            enable_beat_bounce: true,
+            disabled_shaders: HashSet::new(),
+            disabled_transitions: HashSet::new(),
+            disabled_post_fx: HashSet::new(),
+            disabled_overlay_fx: HashSet::new(),
+            disabled_drop_impacts: HashSet::new(),
+            disabled_hypes: HashSet::new(),
+        }
+    }
+}
+
+impl EffectVisibilityFilter {
+    #[inline]
+    pub fn is_shader_enabled(&self, id: &str) -> bool {
+        !self.disabled_shaders.contains(id)
+    }
+
+    #[inline]
+    pub fn is_transition_enabled(&self, id: &str) -> bool {
+        self.enable_transitions && !self.disabled_transitions.contains(id)
+    }
+
+    #[inline]
+    pub fn is_post_fx_enabled(&self, id: &str) -> bool {
+        self.enable_post_fx && !self.disabled_post_fx.contains(id)
+    }
+
+    #[inline]
+    pub fn is_overlay_fx_enabled(&self, id: &str) -> bool {
+        !self.disabled_overlay_fx.contains(id)
+    }
+
+    #[inline]
+    pub fn is_drop_impact_enabled(&self, id: &str) -> bool {
+        self.enable_drop_impacts && !self.disabled_drop_impacts.contains(id)
+    }
+
+    #[inline]
+    pub fn is_hype_enabled(&self, id: &str) -> bool {
+        self.enable_hype_fx && !self.disabled_hypes.contains(id)
+    }
+
+    pub fn total_disabled_items(&self) -> usize {
+        self.disabled_shaders.len()
+            + self.disabled_transitions.len()
+            + self.disabled_post_fx.len()
+            + self.disabled_overlay_fx.len()
+            + self.disabled_drop_impacts.len()
+            + self.disabled_hypes.len()
+    }
+
+    pub fn disabled_layers_count(&self) -> usize {
+        usize::from(!self.enable_transitions)
+            + usize::from(!self.enable_post_fx)
+            + usize::from(!self.enable_drop_impacts)
+            + usize::from(!self.enable_hype_fx)
+            + usize::from(!self.enable_beat_bounce)
+    }
+
+    pub fn reset_all(&mut self) {
+        *self = Self::default();
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -237,6 +341,10 @@ pub struct PersistedStageSettings {
     pub shoutout_text: String,
     #[serde(default)]
     pub video_deck: VideoDeckSettings,
+    #[serde(default)]
+    pub fx_filter: EffectVisibilityFilter,
+    #[serde(default)]
+    pub video_export: VideoExportSettings,
 }
 
 impl Default for PersistedStageSettings {
@@ -276,6 +384,8 @@ impl Default for PersistedStageSettings {
             adaptive: AdaptiveQualitySettings::default(),
             shoutout_text: "SHOUTOUT TO THE CROWD!".to_owned(),
             video_deck: VideoDeckSettings::default(),
+            fx_filter: EffectVisibilityFilter::default(),
+            video_export: VideoExportSettings::default(),
         }
     }
 }
@@ -562,6 +672,7 @@ pub fn starter_scene_presets() -> Vec<ScenePreset> {
 pub struct ProfileStore {
     path: PathBuf,
     last_fingerprint: u64,
+    async_tx: Option<SyncSender<KaguraDiskProfile>>,
 }
 
 impl ProfileStore {
@@ -570,6 +681,51 @@ impl ProfileStore {
         Self {
             path,
             last_fingerprint: 0,
+            async_tx: None,
+        }
+    }
+
+    fn ensure_async_worker(&mut self) -> Option<&SyncSender<KaguraDiskProfile>> {
+        if self.async_tx.is_none() {
+            let (tx, rx) = mpsc::sync_channel::<KaguraDiskProfile>(2);
+            let path = self.path.clone();
+            let mut last_fp = self.last_fingerprint;
+            if thread::Builder::new()
+                .name("kagura-persist".to_owned())
+                .spawn(move || {
+                    while let Ok(mut latest) = rx.recv() {
+                        // Coalesce any queued updates so we only write the latest snapshot once!
+                        while let Ok(newer) = rx.try_recv() {
+                            latest = newer;
+                        }
+                        if let Ok(json) = serde_json::to_string_pretty(&latest) {
+                            let fp = hash_str(&json);
+                            if fp != last_fp {
+                                if let Some(parent) = path.parent() {
+                                    let _ = fs::create_dir_all(parent);
+                                }
+                                if fs::write(&path, json).is_ok() {
+                                    last_fp = fp;
+                                }
+                            }
+                        }
+                    }
+                })
+                .is_ok()
+            {
+                self.async_tx = Some(tx);
+            }
+        }
+        self.async_tx.as_ref()
+    }
+
+    /// Non-blocking auto-save: serializes and writes `kagura-settings.json` on a dedicated
+    /// background worker thread so live 60 FPS effect switching NEVER hitches on disk I/O!
+    pub fn save_if_changed_async(&mut self, profile: &KaguraDiskProfile) {
+        if let Some(tx) = self.ensure_async_worker() {
+            let _ = tx.try_send(profile.clone());
+        } else {
+            let _ = self.save_if_changed(profile);
         }
     }
 
@@ -713,6 +869,7 @@ mod tests {
         let mut store = ProfileStore {
             path: tmp.clone(),
             last_fingerprint: 0,
+            async_tx: None,
         };
 
         let mut prof = KaguraDiskProfile::default();
@@ -730,6 +887,7 @@ mod tests {
         let mut reader = ProfileStore {
             path: tmp.clone(),
             last_fingerprint: 0,
+            async_tx: None,
         };
         let loaded = reader.load();
         assert!((loaded.stage.intensity - 1.25).abs() < 1e-4);

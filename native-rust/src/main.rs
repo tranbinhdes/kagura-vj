@@ -33,6 +33,7 @@ mod pro_widgets;
 mod text_logo_fx;
 mod ui_labels;
 mod video_deck;
+mod video_exporter;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -61,8 +62,8 @@ use crate::hype_fx::{
 };
 use crate::mixset_player::MixsetPlayer;
 use crate::persistence::{
-    starter_overlay_presets, starter_scene_presets, KaguraDiskProfile, OverlayBrandSnapshot, OverlayStylePreset,
-    ProfileStore, ScenePreset,
+    starter_overlay_presets, starter_scene_presets, EffectVisibilityFilter, KaguraDiskProfile, OverlayBrandSnapshot,
+    OverlayStylePreset, ProfileStore, ScenePreset,
 };
 use crate::pro_widgets::{
     active_value_badge, apply_studio_graphite_theme, dot_item_tile, glass_card, header_level_meter, hype_pad_tile,
@@ -79,6 +80,10 @@ use crate::ui_labels::{
     palette_display_name, section_label, tr, AboutTab, ControlTab, UiLang,
 };
 use crate::video_deck::{VideoBlendMode, VideoDeckManager};
+use crate::video_exporter::{
+    reveal_in_file_manager, ExportState, VideoExportFormat, VideoExportQuality, VideoExportResolution,
+    VideoExporterManager,
+};
 
 struct NonRepeatDeck {
     rng_state: u64,
@@ -190,19 +195,37 @@ impl NonRepeatDeck {
         !sh_blocked && !key_blocked
     }
 
+    fn clear_filter_bags(&mut self) {
+        self.shader_bags.clear();
+        self.overlay_bags.clear();
+        self.transition_bags.clear();
+        self.post_fx_bags.clear();
+        self.drop_bag.clear();
+    }
+
     fn draw_shader(
         &mut self,
         shaders: &[Arc<ShaderEntry>],
         mood_id: &str,
         shader_filter: u8,
         current_idx: usize,
+        fx_filter: &EffectVisibilityFilter,
     ) -> usize {
-        let pool: Vec<usize> = shaders
+        let mut pool: Vec<usize> = shaders
             .iter()
             .enumerate()
-            .filter(|(_, s)| Self::shader_matches_filter(s, mood_id, shader_filter))
+            .filter(|(_, s)| Self::shader_matches_filter(s, mood_id, shader_filter) && fx_filter.is_shader_enabled(&s.id))
             .map(|(i, _)| i)
             .collect();
+        if pool.is_empty() {
+            // Fallback to any enabled shader across all moods before falling back to current_idx
+            pool = shaders
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| fx_filter.is_shader_enabled(&s.id))
+                .map(|(i, _)| i)
+                .collect();
+        }
         if pool.is_empty() {
             return current_idx;
         }
@@ -210,7 +233,11 @@ impl NonRepeatDeck {
         let key_cap = distinct_keys.len().saturating_sub(1).min(10);
         let sh_cap = pool.len().saturating_sub(1).min(64);
 
-        let bag_key = format!("{mood_id}:{shader_filter}");
+        let norm_filter = if shader_filter == 1 { 1 } else { 0 };
+        let bag_key = format!("{mood_id}:{norm_filter}");
+        if let Some(bag) = self.shader_bags.get_mut(&bag_key) {
+            bag.retain(|&idx| shaders.get(idx).is_some_and(|s| fx_filter.is_shader_enabled(&s.id)));
+        }
         if self.shader_bags.get(&bag_key).map(Vec::is_empty).unwrap_or(true) {
             let mut fresh: Vec<usize> = if pool.len() > 1 {
                 pool.iter().copied().filter(|&i| i != current_idx).collect()
@@ -306,18 +333,35 @@ impl NonRepeatDeck {
         pick
     }
 
-    fn draw_transition(&mut self, transitions: &[TransitionPreset], mood_id: &str, current_idx: usize) -> usize {
-        let pool: Vec<usize> = transitions
+    fn draw_transition(
+        &mut self,
+        transitions: &[TransitionPreset],
+        mood_id: &str,
+        current_idx: usize,
+        fx_filter: &EffectVisibilityFilter,
+    ) -> usize {
+        let mut pool: Vec<usize> = transitions
             .iter()
             .enumerate()
-            .filter(|(_, t)| t.mood == mood_id || t.mood == "all")
+            .filter(|(_, t)| (t.mood == mood_id || t.mood == "all") && fx_filter.is_transition_enabled(&t.id))
             .map(|(i, _)| i)
             .collect();
+        if pool.is_empty() {
+            pool = transitions
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| fx_filter.is_transition_enabled(&t.id))
+                .map(|(i, _)| i)
+                .collect();
+        }
         if pool.is_empty() {
             return current_idx.min(transitions.len().saturating_sub(1));
         }
         let cap = pool.len().saturating_sub(1).min(18);
         let key = format!("tr:{mood_id}");
+        if let Some(bag) = self.transition_bags.get_mut(&key) {
+            bag.retain(|&idx| transitions.get(idx).is_some_and(|t| fx_filter.is_transition_enabled(&t.id)));
+        }
         if self.transition_bags.get(&key).map(Vec::is_empty).unwrap_or(true) {
             let mut fresh = pool;
             self.shuffle_slice(&mut fresh);
@@ -381,17 +425,23 @@ impl NonRepeatDeck {
         pick
     }
 
-    fn draw_drop_impact(&mut self, drop_impacts: &[DropImpactPreset]) -> usize {
+    fn draw_drop_impact(
+        &mut self,
+        drop_impacts: &[DropImpactPreset],
+        fx_filter: &EffectVisibilityFilter,
+    ) -> usize {
         let pool: Vec<usize> = drop_impacts
             .iter()
             .enumerate()
-            .filter(|(_, d)| d.id != "auto")
+            .filter(|(_, d)| d.id != "auto" && fx_filter.is_drop_impact_enabled(&d.id))
             .map(|(i, _)| i)
             .collect();
         if pool.is_empty() {
             return 0;
         }
         let cap = pool.len().saturating_sub(1).min(24);
+        self.drop_bag
+            .retain(|&idx| drop_impacts.get(idx).is_some_and(|d| fx_filter.is_drop_impact_enabled(&d.id)));
         if self.drop_bag.is_empty() {
             let mut fresh = pool;
             self.shuffle_slice(&mut fresh);
@@ -495,7 +545,8 @@ struct VisualHoldGuard {
 
 impl VisualHoldGuard {
     const MIN_BURST_GAP_SECS: f32 = 0.68;
-    const MIN_DIRECT_CLICK_GAP_SECS: f32 = 0.24;
+    // Instant direct clicks on shader/FX tiles (0ms input lag!)
+    const MIN_DIRECT_CLICK_GAP_SECS: f32 = 0.0;
 
     fn new() -> Self {
         Self {
@@ -617,12 +668,17 @@ struct KaguraNativeApp {
     active_tab: ControlTab,
     about_open: bool,
     about_tab: AboutTab,
-    shader_filter: u8,     // 0 = Featured Core (39), 1 = All in Mood (239), 2 = Studio Pack (+200)
+    fx_filter_open: bool,
+    fx_filter_tab: u8, // 0=Shaders, 1=Transitions, 2=PostFX, 3=OverlayFX, 4=DropFX, 5=HypePads
+    fx_filter_search: String,
+    fx_filter_mood_only: bool,
+    video_export_open: bool,
+    shader_filter: u8,     // 0 = By Mood, 1 = All (268), 2 = Video VJ
     shader_search: String,
     transition_filter: u8, // 0 = By Mood, 1 = All (103), 2 = Slash/Doors, 3 = Portal/Swirl, 4 = Laser/Glitch
     post_fx_filter: u8,    // 0 = By Mood, 1 = All (109), 2 = Core (9), 3 = Optics/Film, 4 = Glitch/Kaleido, 5 = Laser/Drop
     drop_filter: u8,       // 0 = By Mood, 1 = All (54)
-    overlay_group_tab: u8, // 0 = By Mood, 1 = All (306), 2..6 = 5 Typographic Style Groups
+    overlay_group_tab: u8, // 0 = By Mood, 1 = All (106), 2..6 = 5 Typographic Style Groups
     text_fx_search: String,
     new_scene_preset_name: String,
     new_ov_preset_name: String,
@@ -659,6 +715,10 @@ struct KaguraNativeApp {
 
     // Multi-Video VJ Visual Deck (async FFmpeg pipe + smart beat/drop scene cutter)
     video_deck: VideoDeckManager,
+    // External Video Exporter (async 3-slot GPU readback -> ffmpeg MP4/WebM/MOV + audio mux)
+    video_exporter: VideoExporterManager,
+    export_capture_frame_id: u64,
+    prewarm_pause_until: Instant,
 
     // Non-Repeating Shuffle-Bag + Archetype History Deck & Minimum Visual Hold Guard
     deck: NonRepeatDeck,
@@ -923,6 +983,11 @@ impl KaguraNativeApp {
             active_tab: ControlTab::Scenes,
             about_open: false,
             about_tab: AboutTab::Overview,
+            fx_filter_open: false,
+            fx_filter_tab: 0,
+            fx_filter_search: String::new(),
+            fx_filter_mood_only: false,
+            video_export_open: false,
             shader_filter: 0,
             shader_search: String::new(),
             transition_filter: 0,
@@ -948,6 +1013,9 @@ impl KaguraNativeApp {
             ai_status,
             ai_last_decision: None,
             video_deck,
+            video_exporter: VideoExporterManager::new(),
+            export_capture_frame_id: 0,
+            prewarm_pause_until: now,
             ai_busy: false,
             ai_waking: false,
             ai_rx,
@@ -1065,18 +1133,42 @@ impl KaguraNativeApp {
         if next_idx >= self.catalog.shaders.len() || next_idx == self.selected_shader_idx {
             return;
         }
-        let tr_idx = if self.profile.stage.ai_transition {
+        // Pause background idle prewarmer for 450ms around every scene switch so DX12/Vulkan PSO compilation never contends!
+        self.prewarm_pause_until = now + Duration::from_millis(450);
+
+        let tr_idx = if !self.profile.stage.fx_filter.enable_transitions {
+            // Transitions master-disabled -> instant Hard-Cut (index 1)
+            self.transitions
+                .iter()
+                .position(|t| t.id == "hardcut")
+                .unwrap_or(1)
+        } else if self.profile.stage.ai_transition {
             let mood_id = self.current_mood_id().to_owned();
             let cur_tr = self
                 .outgoing_shader
                 .map(|(_, _, t)| t)
                 .unwrap_or(self.selected_transition_idx);
-            let picked_tr = self.deck.draw_transition(&self.transitions, &mood_id, cur_tr);
+            let picked_tr = self
+                .deck
+                .draw_transition(&self.transitions, &mood_id, cur_tr, &self.profile.stage.fx_filter);
             self.selected_transition_idx = picked_tr;
             self.profile.stage.transition_id = self.transitions[picked_tr].id.clone();
             picked_tr
-        } else {
+        } else if self
+            .profile
+            .stage
+            .fx_filter
+            .is_transition_enabled(&self.transitions[self.selected_transition_idx].id)
+        {
             self.selected_transition_idx
+        } else {
+            let mood_id = self.current_mood_id().to_owned();
+            self.deck.draw_transition(
+                &self.transitions,
+                &mood_id,
+                self.selected_transition_idx,
+                &self.profile.stage.fx_filter,
+            )
         };
 
         // Zero-teleport guard: if the target shader pipeline is still compiling on the background thread,
@@ -1100,6 +1192,20 @@ impl KaguraNativeApp {
         self.selected_mood_idx = mood_idx;
         let mood_id = self.catalog.moods[mood_idx].id.clone();
         self.profile.stage.mood = mood_id.clone();
+        self.prewarm_pause_until = now + Duration::from_millis(450);
+        // Proactively prewarm top enabled shaders of the newly selected mood in the background!
+        if let Some(sr) = &self.shader_ready {
+            let fx_f = &self.profile.stage.fx_filter;
+            let mood_shaders: Vec<Arc<ShaderEntry>> = self
+                .catalog
+                .shaders
+                .iter()
+                .filter(|s| s.mood == mood_id && fx_f.is_shader_enabled(&s.id))
+                .take(8)
+                .cloned()
+                .collect();
+            sr.prioritize_batch(&mood_shaders);
+        }
         if manual {
             self.manual_shader_pause_bars = 16;
             self.profile.active_scene_preset_id = None;
@@ -1132,12 +1238,17 @@ impl KaguraNativeApp {
         } else {
             self.hold_guard.can_auto_switch_post_fx(now, self.profile.stage.scene_hold_secs)
         };
-        if self.profile.stage.ai_post_fx && self.drop_override_until.is_none() && can_pfx {
+        if self.profile.stage.ai_post_fx
+            && self.profile.stage.fx_filter.enable_post_fx
+            && self.drop_override_until.is_none()
+            && can_pfx
+        {
             let pfx_scope = format!("pfx_mood:{mood_id}");
+            let fx_f = &self.profile.stage.fx_filter;
             let pick = self
                 .deck
                 .draw_post_fx(&self.post_fx_list, &pfx_scope, self.selected_post_fx_idx, |p| {
-                    p.mood == mood_id
+                    p.mood == mood_id && fx_f.is_post_fx_enabled(&p.id)
                 });
             self.selected_post_fx_idx = pick;
             self.profile.stage.post_fx_id = self.post_fx_list[pick].id.clone();
@@ -1152,10 +1263,11 @@ impl KaguraNativeApp {
         };
         if self.profile.stage.ai_overlay_preset_sync && can_ov {
             let fx_scope = format!("ov_mood:{mood_id}");
+            let fx_f = &self.profile.stage.fx_filter;
             let pick = self
                 .deck
                 .draw_text_fx(&self.text_fx_catalog, &fx_scope, self.selected_text_fx_idx, |f| {
-                    f.mood == mood_id
+                    f.mood == mood_id && fx_f.is_overlay_fx_enabled(&f.id)
                 });
             self.selected_text_fx_idx = pick;
             self.profile.stage.overlay_effect_id = self.text_fx_catalog[pick].id.clone();
@@ -1170,49 +1282,68 @@ impl KaguraNativeApp {
             mood_id,
             self.shader_filter,
             self.selected_shader_idx,
+            &self.profile.stage.fx_filter,
         )
     }
 
     fn draw_next_overlay_fx(&mut self) -> usize {
         let cur_mood = self.current_mood_id().to_owned();
+        let fx_f = &self.profile.stage.fx_filter;
         if self.profile.stage.ai_overlay_preset_sync || self.overlay_group_tab == 0 {
             let scope = format!("ov_mood:{cur_mood}");
             self.deck
                 .draw_text_fx(&self.text_fx_catalog, &scope, self.selected_text_fx_idx, |f| {
-                    f.mood == cur_mood
+                    f.mood == cur_mood && fx_f.is_overlay_fx_enabled(&f.id)
                 })
         } else if self.overlay_group_tab >= 2 {
             let cur_grp = OverlayGroup::ALL[(self.overlay_group_tab - 2) as usize];
             let scope = format!("ov_grp:{cur_grp:?}");
             self.deck
                 .draw_text_fx(&self.text_fx_catalog, &scope, self.selected_text_fx_idx, |f| {
-                    f.group == cur_grp
+                    f.group == cur_grp && fx_f.is_overlay_fx_enabled(&f.id)
                 })
         } else {
             self.deck
-                .draw_text_fx(&self.text_fx_catalog, "ov_all", self.selected_text_fx_idx, |_| true)
+                .draw_text_fx(&self.text_fx_catalog, "ov_all", self.selected_text_fx_idx, |f| {
+                    fx_f.is_overlay_fx_enabled(&f.id)
+                })
         }
     }
 
     fn trigger_drop_climax(&mut self, now: Instant) {
-        let chosen_drop_idx = if self.drop_impacts[self.selected_drop_idx].id == "auto" {
-            self.deck.draw_drop_impact(&self.drop_impacts)
+        if !self.profile.stage.fx_filter.enable_drop_impacts {
+            return;
+        }
+        let chosen_drop_idx = if self.drop_impacts[self.selected_drop_idx].id == "auto"
+            || !self
+                .profile
+                .stage
+                .fx_filter
+                .is_drop_impact_enabled(&self.drop_impacts[self.selected_drop_idx].id)
+        {
+            self.deck
+                .draw_drop_impact(&self.drop_impacts, &self.profile.stage.fx_filter)
         } else {
             self.selected_drop_idx
         };
         let active_drop = self.drop_impacts[chosen_drop_idx].clone();
-        if let Some(pfx_idx) = self.post_fx_list.iter().position(|p| p.id == active_drop.post_fx_id) {
-            let restore_idx = self
-                .drop_override_until
-                .map(|(_, saved)| saved)
-                .unwrap_or(self.selected_post_fx_idx);
-            self.selected_post_fx_idx = pfx_idx;
-            self.drop_override_until = Some((now + Duration::from_millis(3200), restore_idx));
+        if self.profile.stage.fx_filter.enable_post_fx {
+            if let Some(pfx_idx) = self.post_fx_list.iter().position(|p| p.id == active_drop.post_fx_id) {
+                let restore_idx = self
+                    .drop_override_until
+                    .map(|(_, saved)| saved)
+                    .unwrap_or(self.selected_post_fx_idx);
+                self.selected_post_fx_idx = pfx_idx;
+                self.drop_override_until = Some((now + Duration::from_millis(3200), restore_idx));
+            }
         }
-        if self.profile.stage.ai_auto_hype {
+        if self.profile.stage.ai_auto_hype && self.profile.stage.fx_filter.enable_hype_fx {
             if let Some(hype_id) = active_drop.paired_hype {
-                // Strictly visual/lighting/pyro Hypes only — text callouts are 100% DJ manual!
-                self.hype_runtime.trigger_auto_visual_only(hype_id, now);
+                let id_key = format!("{hype_id:?}");
+                if self.profile.stage.fx_filter.is_hype_enabled(&id_key) {
+                    // Strictly visual/lighting/pyro Hypes only — text callouts are 100% DJ manual!
+                    self.hype_runtime.trigger_auto_visual_only(hype_id, now);
+                }
             }
         }
     }
@@ -1287,7 +1418,7 @@ impl KaguraNativeApp {
         }
 
         let active_mood = self.current_mood_id().to_owned();
-        // Arbitrate AI shader choice through NonRepeatDeck so LRU cache hits or Studio (+200) mode NEVER repeat!
+        // Arbitrate AI shader choice through NonRepeatDeck + EffectVisibilityFilter so disabled/recent shaders NEVER appear!
         let next_shader_idx = self
             .catalog
             .shaders
@@ -1295,6 +1426,11 @@ impl KaguraNativeApp {
             .position(|s| s.id == dec.shader_id)
             .filter(|&idx| {
                 idx != self.selected_shader_idx
+                    && self
+                        .profile
+                        .stage
+                        .fx_filter
+                        .is_shader_enabled(&self.catalog.shaders[idx].id)
                     && NonRepeatDeck::shader_matches_filter(&self.catalog.shaders[idx], &active_mood, self.shader_filter)
                     && self
                         .deck
@@ -1324,33 +1460,40 @@ impl KaguraNativeApp {
         } else {
             self.hold_guard.can_auto_switch_post_fx(now, self.profile.stage.scene_hold_secs)
         };
-        if self.profile.stage.ai_post_fx && self.drop_override_until.is_none() && can_pfx {
+        if self.profile.stage.ai_post_fx
+            && self.profile.stage.fx_filter.enable_post_fx
+            && self.drop_override_until.is_none()
+            && can_pfx
+        {
             let is_drop = dec.section == SongSection::Drop;
+            let fx_f = &self.profile.stage.fx_filter;
             let pfx_idx = self
                 .post_fx_list
                 .iter()
                 .position(|p| p.id == dec.post_fx_mode)
                 .filter(|&idx| {
                     idx != self.selected_post_fx_idx
+                        && fx_f.is_post_fx_enabled(&self.post_fx_list[idx].id)
                         && !self.deck.recent_post_fx.iter().rev().take(12).any(|&r| r == idx)
                 })
                 .unwrap_or_else(|| {
                     if is_drop {
                         self.deck
                             .draw_post_fx(&self.post_fx_list, "pfx_ai_drop", self.selected_post_fx_idx, |p| {
-                                matches!(
-                                    p.base_kind,
-                                    crate::gpu_stage::PostFxKind::DropWarp
-                                        | crate::gpu_stage::PostFxKind::DropLaser
-                                        | crate::gpu_stage::PostFxKind::DropPrism
-                                        | crate::gpu_stage::PostFxKind::DropStrobe
-                                )
+                                fx_f.is_post_fx_enabled(&p.id)
+                                    && matches!(
+                                        p.base_kind,
+                                        crate::gpu_stage::PostFxKind::DropWarp
+                                            | crate::gpu_stage::PostFxKind::DropLaser
+                                            | crate::gpu_stage::PostFxKind::DropPrism
+                                            | crate::gpu_stage::PostFxKind::DropStrobe
+                                    )
                             })
                     } else {
                         let scope = format!("pfx_mood:{active_mood}");
                         self.deck
                             .draw_post_fx(&self.post_fx_list, &scope, self.selected_post_fx_idx, |p| {
-                                p.mood == active_mood || p.mood == "all"
+                                fx_f.is_post_fx_enabled(&p.id) && (p.mood == active_mood || p.mood == "all")
                             })
                     }
                 });
@@ -1368,12 +1511,14 @@ impl KaguraNativeApp {
         };
         if self.profile.stage.ai_overlay_preset_sync && can_ov {
             let is_drop = dec.section == SongSection::Drop;
+            let fx_f = &self.profile.stage.fx_filter;
             let fx_idx = self
                 .text_fx_catalog
                 .iter()
                 .position(|f| f.id == dec.overlay_effect)
                 .filter(|&idx| {
                     idx != self.selected_text_fx_idx
+                        && fx_f.is_overlay_fx_enabled(&self.text_fx_catalog[idx].id)
                         && (is_drop || self.text_fx_catalog[idx].mood == active_mood)
                         && self
                             .deck
@@ -1383,13 +1528,13 @@ impl KaguraNativeApp {
                     if is_drop {
                         self.deck
                             .draw_text_fx(&self.text_fx_catalog, "ov_ai_drop", self.selected_text_fx_idx, |f| {
-                                f.group == OverlayGroup::Drop
+                                f.group == OverlayGroup::Drop && fx_f.is_overlay_fx_enabled(&f.id)
                             })
                     } else {
                         let scope = format!("ov_mood:{active_mood}");
                         self.deck
                             .draw_text_fx(&self.text_fx_catalog, &scope, self.selected_text_fx_idx, |f| {
-                                f.mood == active_mood
+                                f.mood == active_mood && fx_f.is_overlay_fx_enabled(&f.id)
                             })
                     }
                 });
@@ -1533,8 +1678,9 @@ impl KaguraNativeApp {
             }
         }
         if let Some(sr) = &self.shader_ready {
-            sr.set_transition_active(self.outgoing_shader.is_some());
+            sr.set_transition_active(self.outgoing_shader.is_some() || now < self.prewarm_pause_until);
         }
+        self.video_exporter.poll_housekeeping();
 
         // Prune expired One-Shot Crowd Hype triggers
         self.hype_runtime.prune_expired(now);
@@ -1710,10 +1856,10 @@ impl KaguraNativeApp {
             }
         }
 
-        // Throttled deduplicated auto-save every 1.5s (NOTE: `live_brand` is NOT copied into `saved_overlay_brand` here!)
+        // Non-blocking background auto-save every 1.5s (0.00 ms UI thread disk stall!)
         if now.duration_since(self.last_auto_save_check) >= Duration::from_millis(1500) {
             self.last_auto_save_check = now;
-            let _ = self.store.save_if_changed(&self.profile);
+            self.store.save_if_changed_async(&self.profile);
         }
     }
 
@@ -1724,17 +1870,25 @@ impl KaguraNativeApp {
             pal4[i] = [pal[i][0], pal[i][1], pal[i][2], 1.0];
         }
 
-        let scale = if self.profile.stage.adaptive.igpu_mode {
+        let shader_a = Arc::clone(&self.catalog.shaders[self.selected_shader_idx]);
+        let mut scale = if self.profile.stage.adaptive.igpu_mode {
             self.profile.stage.adaptive.render_scale.min(0.70)
         } else {
             self.profile.stage.adaptive.render_scale
+        };
+        // Automatically protect 60 FPS on the 11 heavy raymarching shaders (`gpuCost == "high"`) in Auto mode
+        if self.profile.stage.adaptive.mode == "auto" && shader_a.gpu_cost == "high" {
+            let cap = if self.is_integrated_gpu { 0.70 } else { 0.85 };
+            scale = scale.min(cap);
         }
-        .clamp(0.5, 1.0);
+        let scale = scale.clamp(0.5, 1.0);
         let target_w = ((stage_pixel_size[0] as f32 * scale).round() as u32).clamp(320, 1920);
         let target_h = ((stage_pixel_size[1] as f32 * scale).round() as u32).clamp(180, 1080);
-
-        let shader_a = Arc::clone(&self.catalog.shaders[self.selected_shader_idx]);
-        let bg_b = self.profile.stage.bg_bounce;
+        let bg_b = if self.profile.stage.fx_filter.enable_beat_bounce {
+            self.profile.stage.bg_bounce
+        } else {
+            0.0
+        };
         let sens = self.profile.stage.audio_sensitivity.clamp(0.1, 2.0);
         let true_mid = ((0.40 * dsp.low_mid + 0.60 * dsp.mid) * sens).clamp(0.0, 1.4);
         let true_high = ((0.55 * dsp.presence + 0.45 * dsp.air) * sens).clamp(0.0, 1.4);
@@ -1788,7 +1942,13 @@ impl KaguraNativeApp {
         }
 
         let pfx = &self.post_fx_list[self.selected_post_fx_idx.min(self.post_fx_list.len() - 1)];
-        let drop_flash = if self.drop_override_until.is_some() {
+        let pfx_enabled = self.profile.stage.fx_filter.enable_post_fx;
+        let effective_pfx_idx = if pfx_enabled {
+            pfx.base_kind.to_index()
+        } else {
+            crate::gpu_stage::PostFxKind::Clean.to_index()
+        };
+        let drop_flash = if self.drop_override_until.is_some() && self.profile.stage.fx_filter.enable_drop_impacts {
             self.drop_impacts[self.selected_drop_idx].overdrive[1] - 1.0
         } else {
             0.0
@@ -1802,10 +1962,14 @@ impl KaguraNativeApp {
             self.spec_punch_env,
             dsp.song_section,
         );
-        let (hype_slot, hype_extra) = self.hype_runtime.pack_gpu_uniforms(now);
+        let (hype_slot, hype_extra) = if self.profile.stage.fx_filter.enable_hype_fx {
+            self.hype_runtime.pack_gpu_uniforms(now)
+        } else {
+            ([0.0; 4], [0.0; 4])
+        };
         let post = PostCompositeUniforms {
             res_time: [target_w as f32, target_h as f32, self.audio_time, dsp.beat_phase as f32],
-            mode_trans: [pfx.base_kind.to_index(), 0.0, trans_algo, trans_t],
+            mode_trans: [effective_pfx_idx, 0.0, trans_algo, trans_t],
             audio_dyn: [
                 self.spec_punch_env.clamp(0.0, 1.2),
                 dsp.drop_impulse.max(if self.drop_override_until.is_some() { 0.65 } else { 0.0 }),
@@ -1847,6 +2011,12 @@ impl KaguraNativeApp {
                 ((dsp.peak_hold64.get(i).copied().unwrap_or(0.0) * spec_gain).clamp(0.0, 1.0) * 255.0) as u8;
         }
 
+        let (export_tap, export_capture_due) = if self.export_capture_frame_id != frame_id {
+            self.export_capture_frame_id = frame_id;
+            self.video_exporter.poll_capture_for_frame(now)
+        } else {
+            (None, false)
+        };
         let active_trans_seq = if shader_b_pair.is_some() { self.transition_seq } else { 0 };
         egui_wgpu::Callback::new_paint_callback(
             egui::Rect::NOTHING,
@@ -1861,6 +2031,8 @@ impl KaguraNativeApp {
                 post,
                 audio_bytes,
                 video_frame: vid_frame,
+                export_tap,
+                export_capture_due,
             },
         )
     }
@@ -1919,18 +2091,20 @@ impl KaguraNativeApp {
             paint_text_logo_overlay(&stage_painter, &params);
         }
 
-        // Layer 3: Live DJ Crowd Hype Pads (20 effects)
-        paint_active_hype_effects(
-            &stage_painter,
-            rect,
-            &self.hype_runtime,
-            now,
-            time_s,
-            self.spec_punch_env,
-            self.profile.stage.safe_strobe,
-            &self.profile.stage.shoutout_text,
-            pal,
-        );
+        // Layer 3: Live DJ Crowd Hype Pads (20 effects, gated by EffectVisibilityFilter)
+        if self.profile.stage.fx_filter.enable_hype_fx {
+            paint_active_hype_effects(
+                &stage_painter,
+                rect,
+                &self.hype_runtime,
+                now,
+                time_s,
+                self.spec_punch_env,
+                self.profile.stage.safe_strobe,
+                &self.profile.stage.shoutout_text,
+                pal,
+            );
+        }
     }
 
     fn handle_global_hotkeys(&mut self, ctx: &egui::Context, now: Instant) {
@@ -1999,8 +2173,8 @@ impl KaguraNativeApp {
                 }
             }
 
-            // P / Shift+P -> Cycle Color Palette
-            if i.key_pressed(egui::Key::P) {
+            // C / Shift+C (or Shift+P) -> Cycle Color Palette (fixes `P` collision with RaveSiren Hype pad!)
+            if i.key_pressed(egui::Key::C) || (i.modifiers.shift && i.key_pressed(egui::Key::P)) {
                 let total = self.catalog.palettes.len() + 1; // 0 = Auto, 1..=N = palettes
                 let cur = self.selected_palette_idx.map(|x| x + 1).unwrap_or(0);
                 let next = if i.modifiers.shift {
@@ -2017,11 +2191,17 @@ impl KaguraNativeApp {
                 }
             }
 
-            // X -> Cycle Post-FX (Non-Repeating Shuffle-Bag + Anti-Burst Guard!)
-            if i.key_pressed(egui::Key::X) && self.hold_guard.can_burst_switch_post_fx(now) {
+            // X -> Cycle Post-FX (Non-Repeating Shuffle-Bag + EffectVisibilityFilter!)
+            if i.key_pressed(egui::Key::X)
+                && self.profile.stage.fx_filter.enable_post_fx
+                && self.hold_guard.can_burst_switch_post_fx(now)
+            {
+                let fx_f = &self.profile.stage.fx_filter;
                 let pick = self
                     .deck
-                    .draw_post_fx(&self.post_fx_list, "pfx_all", self.selected_post_fx_idx, |_| true);
+                    .draw_post_fx(&self.post_fx_list, "pfx_all", self.selected_post_fx_idx, |p| {
+                        fx_f.is_post_fx_enabled(&p.id)
+                    });
                 self.selected_post_fx_idx = pick;
                 self.profile.stage.post_fx_id = self.post_fx_list[pick].id.clone();
                 self.drop_override_until = None;
@@ -2052,18 +2232,24 @@ impl KaguraNativeApp {
                 }
             }
 
-            // 20 Crowd Hype Pads (`Q..T / Y..P / A..G / H..;`)
-            for spec in &CROWD_HYPE_SPECS {
-                match spec.kind {
-                    HypeTriggerKind::OneShot | HypeTriggerKind::Toggle => {
-                        if i.key_pressed(spec.egui_key) {
-                            self.hype_runtime.trigger_oneshot_or_toggle(spec, now);
-                        }
+            // 20 Crowd Hype Pads (`Q..T / Y..P / A..G / H..;`, gated by EffectVisibilityFilter!)
+            if self.profile.stage.fx_filter.enable_hype_fx && !i.modifiers.shift {
+                for spec in &CROWD_HYPE_SPECS {
+                    let hype_key = format!("{:?}", spec.id);
+                    if !self.profile.stage.fx_filter.is_hype_enabled(&hype_key) {
+                        continue;
                     }
-                    HypeTriggerKind::Hold => {
-                        let down = i.key_down(spec.egui_key);
-                        if down || self.hype_runtime.is_active(spec.id) {
-                            self.hype_runtime.set_hold_state(spec, Some(down), None, now);
+                    match spec.kind {
+                        HypeTriggerKind::OneShot | HypeTriggerKind::Toggle => {
+                            if i.key_pressed(spec.egui_key) {
+                                self.hype_runtime.trigger_oneshot_or_toggle(spec, now);
+                            }
+                        }
+                        HypeTriggerKind::Hold => {
+                            let down = i.key_down(spec.egui_key);
+                            if down || self.hype_runtime.is_active(spec.id) {
+                                self.hype_runtime.set_hold_state(spec, Some(down), None, now);
+                            }
                         }
                     }
                 }
@@ -2222,6 +2408,39 @@ impl KaguraNativeApp {
                                 self.toggle_stage_fullscreen();
                             }
 
+                            // External Video Recorder / Exporter (`● REC MM:SS` when live, or `Xuất Video` modal)
+                            let is_rec = self.video_exporter.is_recording();
+                            let rec_label = if is_rec {
+                                let secs = self.video_exporter.recording_elapsed_secs() as u32;
+                                format!("● REC {:02}:{:02}", secs / 60, secs % 60)
+                            } else {
+                                tr(lang, "Xuất Video", "Export").to_owned()
+                            };
+                            let rec_btn = egui::Button::new(
+                                egui::RichText::new(rec_label)
+                                    .size(11.0)
+                                    .strong()
+                                    .color(if is_rec { egui::Color32::WHITE } else { COL_INK }),
+                            )
+                            .fill(if is_rec { COL_DANGER_BRIGHT } else { COL_RAISED })
+                            .stroke(if is_rec {
+                                egui::Stroke::new(1.2_f32, egui::Color32::from_rgb(255, 120, 120))
+                            } else {
+                                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(45, 53, 72))
+                            })
+                            .corner_radius(6.0);
+                            if ui
+                                .add_sized([86.0, 26.0], rec_btn)
+                                .on_hover_text(tr(
+                                    lang,
+                                    "Mở bảng Xuất Video ngoài (MP4/WebM/MOV + Âm thanh) hoặc dừng ghi",
+                                    "Open External Video Export (MP4/WebM/MOV + Audio) or stop recording",
+                                ))
+                                .clicked()
+                            {
+                                self.video_export_open = true;
+                            }
+
                             // Open / Close Stage Window
                             let stg_label = if self.stage_open {
                                 tr(lang, "● Sân khấu mở", "● Stage live")
@@ -2271,7 +2490,7 @@ impl KaguraNativeApp {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        let ver_txt = "Kagura VJ v3.2.1 · Portable AI";
+                        let ver_txt = "Kagura VJ v3.3.0 · Portable AI";
                         if ui
                             .add(
                                 egui::Button::new(egui::RichText::new(ver_txt).size(10.8).color(COL_INK_MUTED))
@@ -2285,6 +2504,33 @@ impl KaguraNativeApp {
                             .clicked()
                         {
                             self.about_open = true;
+                        }
+                        ui.label(egui::RichText::new("·").size(10.5).color(COL_INK_MUTED));
+                        let off_cnt = self.profile.stage.fx_filter.total_disabled_items()
+                            + self.profile.stage.fx_filter.disabled_layers_count();
+                        let fx_lbl = if off_cnt > 0 {
+                            format!("{} ({off_cnt})", tr(lang, "Bộ lọc FX", "FX Filter"))
+                        } else {
+                            tr(lang, "Bộ lọc FX", "FX Filter").to_owned()
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(fx_lbl)
+                                        .size(10.8)
+                                        .strong()
+                                        .color(if off_cnt > 0 { COL_ACCENT } else { COL_INK_SEC }),
+                                )
+                                .frame(false),
+                            )
+                            .on_hover_text(tr(
+                                lang,
+                                "Bật / tắt các lớp và từng hiệu ứng được phép xuất hiện trên Visual",
+                                "Enable / disable visual layers and individual effects in the stage pool",
+                            ))
+                            .clicked()
+                        {
+                            self.fx_filter_open = !self.fx_filter_open;
                         }
                         ui.label(egui::RichText::new("·").size(10.5).color(COL_INK_MUTED));
                         if ui
@@ -2701,8 +2947,18 @@ impl KaguraNativeApp {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.shader_search)
                             .hint_text(tr(lang, "Tìm cảnh…", "Search…"))
-                            .desired_width(110.0),
+                            .desired_width(96.0),
                     );
+                }
+                let fx_off = self.profile.stage.fx_filter.total_disabled_items()
+                    + self.profile.stage.fx_filter.disabled_layers_count();
+                let fx_btn_lbl = if fx_off > 0 {
+                    format!("{} ({fx_off})", tr(lang, "Lọc FX", "FX Filter"))
+                } else {
+                    tr(lang, "Lọc FX", "FX Filter").to_owned()
+                };
+                if seg_btn(ui, fx_off > 0, &fx_btn_lbl, "") {
+                    self.fx_filter_open = true;
                 }
                 if self.video_deck.is_playing() && self.profile.stage.video_deck.enabled {
                     let clip_tag = self
@@ -4770,6 +5026,586 @@ impl KaguraNativeApp {
         }
     }
 
+    fn render_fx_filter_modal(&mut self, ctx: &egui::Context, now: Instant) {
+        if !self.fx_filter_open {
+            return;
+        }
+        let lang = self.lang();
+        let is_en = lang == UiLang::En;
+        let cur_mood = self.current_mood_id().to_owned();
+        let mut open = self.fx_filter_open;
+        let mut changed = false;
+
+        egui::Window::new(tr(
+            lang,
+            "Bộ lọc Hiệu ứng Visual (Bật / Tắt hiệu ứng xuất hiện trên sân khấu)",
+            "Visual FX Filter (Enable / Disable stage effects)",
+        ))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .fixed_size([780.0, 560.0])
+        .frame(
+            egui::Frame::window(&ctx.style())
+                .fill(egui::Color32::from_rgb(20, 22, 27))
+                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(56, 60, 72)))
+                .corner_radius(12.0)
+                .inner_margin(egui::Margin::same(14)),
+        )
+        .show(ctx, |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+
+            // 1) Master Layer Switches (instant 1-click ON/OFF for whole visual layers)
+            well_tray(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    ui.label(
+                        egui::RichText::new(tr(lang, "Lớp Visual:", "Visual Layers:"))
+                            .size(11.5)
+                            .strong()
+                            .color(egui::Color32::WHITE),
+                    );
+                    if pro_switch(
+                        ui,
+                        &mut self.profile.stage.fx_filter.enable_transitions,
+                        tr(lang, "Chuyển cảnh", "Transitions"),
+                        "",
+                    ) {
+                        changed = true;
+                    }
+                    if pro_switch(
+                        ui,
+                        &mut self.profile.stage.fx_filter.enable_post_fx,
+                        "Post-FX",
+                        "",
+                    ) {
+                        changed = true;
+                    }
+                    if pro_switch(
+                        ui,
+                        &mut self.profile.stage.fx_filter.enable_drop_impacts,
+                        "Drop FX",
+                        "",
+                    ) {
+                        changed = true;
+                    }
+                    if pro_switch(
+                        ui,
+                        &mut self.profile.stage.fx_filter.enable_hype_fx,
+                        "Hype FX",
+                        "",
+                    ) {
+                        changed = true;
+                    }
+                    if pro_switch(
+                        ui,
+                        &mut self.profile.stage.fx_filter.enable_beat_bounce,
+                        tr(lang, "Nảy Bass", "Beat Bounce"),
+                        "",
+                    ) {
+                        changed = true;
+                    }
+                    if pro_switch(
+                        ui,
+                        &mut self.profile.stage.overlay_enabled,
+                        tr(lang, "Chữ & Logo", "Text & Logo"),
+                        "",
+                    ) {
+                        changed = true;
+                    }
+                });
+            });
+
+            // 2) Category Tabs
+            let cat_tabs: [(u8, &str, &str, usize); 6] = [
+                (0, "Cảnh nền", "Shaders", self.catalog.shaders.len()),
+                (1, "Chuyển cảnh", "Transitions", self.transitions.len()),
+                (2, "Post-FX", "Post-FX", self.post_fx_list.len()),
+                (3, "Chữ & Logo FX", "Overlay FX", self.text_fx_catalog.len()),
+                (4, "Drop FX", "Drop FX", self.drop_impacts.len()),
+                (5, "Hype Pads", "Hype Pads", CROWD_HYPE_SPECS.len()),
+            ];
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (idx, vi, en, cnt) in cat_tabs {
+                    let lbl = format!("{} ({cnt})", tr(lang, vi, en));
+                    if seg_btn(ui, self.fx_filter_tab == idx, &lbl, "") {
+                        self.fx_filter_tab = idx;
+                    }
+                }
+            });
+
+            // 3) Search + Mood Filter + Bulk Actions
+            let q = self.fx_filter_search.trim().to_lowercase();
+            let mood_only = self.fx_filter_mood_only;
+
+            // Collect visible `(id, display_name)` for the active category tab
+            let visible_items: Vec<(String, String)> = match self.fx_filter_tab {
+                0 => self
+                    .catalog
+                    .shaders
+                    .iter()
+                    .filter(|s| (!mood_only || s.mood == cur_mood) && (q.is_empty() || s.name.to_lowercase().contains(&q) || s.id.to_lowercase().contains(&q)))
+                    .map(|s| (s.id.clone(), format!("{} [{}]", s.name, s.mood)))
+                    .collect(),
+                1 => self
+                    .transitions
+                    .iter()
+                    .filter(|t| (!mood_only || t.mood == cur_mood || t.mood == "all") && (q.is_empty() || t.label(is_en).to_lowercase().contains(&q) || t.id.to_lowercase().contains(&q)))
+                    .map(|t| (t.id.clone(), t.label(is_en).to_owned()))
+                    .collect(),
+                2 => self
+                    .post_fx_list
+                    .iter()
+                    .filter(|p| (!mood_only || p.mood == cur_mood || p.mood == "all") && (q.is_empty() || p.label(is_en).to_lowercase().contains(&q) || p.id.to_lowercase().contains(&q)))
+                    .map(|p| (p.id.clone(), p.label(is_en).to_owned()))
+                    .collect(),
+                3 => self
+                    .text_fx_catalog
+                    .iter()
+                    .filter(|f| (!mood_only || f.mood == cur_mood) && (q.is_empty() || f.label(is_en).to_lowercase().contains(&q) || f.id.to_lowercase().contains(&q)))
+                    .map(|f| (f.id.clone(), f.label(is_en).to_owned()))
+                    .collect(),
+                4 => self
+                    .drop_impacts
+                    .iter()
+                    .filter(|d| d.id != "auto" && (!mood_only || d.mood == cur_mood || d.mood == "all") && (q.is_empty() || d.label(is_en).to_lowercase().contains(&q) || d.id.to_lowercase().contains(&q)))
+                    .map(|d| (d.id.clone(), d.label(is_en).to_owned()))
+                    .collect(),
+                _ => CROWD_HYPE_SPECS
+                    .iter()
+                    .filter(|h| q.is_empty() || h.label(is_en).to_lowercase().contains(&q) || format!("{:?}", h.id).to_lowercase().contains(&q))
+                    .map(|h| (format!("{:?}", h.id), format!("[{}] {}", h.key_label, h.label(is_en))))
+                    .collect(),
+            };
+
+            let target_set = match self.fx_filter_tab {
+                0 => &mut self.profile.stage.fx_filter.disabled_shaders,
+                1 => &mut self.profile.stage.fx_filter.disabled_transitions,
+                2 => &mut self.profile.stage.fx_filter.disabled_post_fx,
+                3 => &mut self.profile.stage.fx_filter.disabled_overlay_fx,
+                4 => &mut self.profile.stage.fx_filter.disabled_drop_impacts,
+                _ => &mut self.profile.stage.fx_filter.disabled_hypes,
+            };
+            let enabled_in_view = visible_items.iter().filter(|(id, _)| !target_set.contains(id)).count();
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.fx_filter_search)
+                        .desired_width(180.0)
+                        .hint_text(tr(lang, "Tìm hiệu ứng...", "Search effects...")),
+                );
+                if seg_btn(
+                    ui,
+                    self.fx_filter_mood_only,
+                    tr(lang, "Chỉ Mood hiện tại", "Current Mood only"),
+                    "",
+                ) {
+                    self.fx_filter_mood_only = !self.fx_filter_mood_only;
+                }
+                if seg_btn(ui, false, tr(lang, "Bật tất cả", "Enable all"), "") {
+                    for (id, _) in &visible_items {
+                        target_set.remove(id);
+                    }
+                    changed = true;
+                }
+                if seg_btn(ui, false, tr(lang, "Tắt tất cả", "Disable all"), "") {
+                    for (id, _) in &visible_items {
+                        target_set.insert(id.clone());
+                    }
+                    changed = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{}: {}/{}",
+                            tr(lang, "Đang bật", "Enabled"),
+                            enabled_in_view,
+                            visible_items.len()
+                        ))
+                        .size(11.2)
+                        .strong()
+                        .color(COL_CYAN),
+                    );
+                });
+            });
+
+            // 4) Scrollable 3-column Checkbox Grid
+            egui::ScrollArea::vertical()
+                .id_salt("kagura_fx_filter_scroll")
+                .max_height(355.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let cols = 3usize;
+                    let col_w = ((ui.available_width() - 16.0) / cols as f32).max(160.0);
+                    egui::Grid::new("kagura_fx_filter_grid")
+                        .num_columns(cols)
+                        .spacing([6.0, 4.0])
+                        .show(ui, |ui| {
+                            for (idx, (id, label)) in visible_items.iter().enumerate() {
+                                let mut on = !target_set.contains(id);
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(col_w, 24.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        let txt = egui::RichText::new(label).size(11.2).color(if on {
+                                            COL_INK
+                                        } else {
+                                            COL_INK_MUTED
+                                        });
+                                        if ui.checkbox(&mut on, txt).changed() {
+                                            if on {
+                                                target_set.remove(id);
+                                            } else {
+                                                target_set.insert(id.clone());
+                                            }
+                                            changed = true;
+                                        }
+                                    },
+                                );
+                                if idx % cols == cols - 1 {
+                                    ui.end_row();
+                                }
+                            }
+                        });
+                });
+
+            // 5) Footer actions
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if seg_btn(ui, false, tr(lang, "Đặt lại bật tất cả", "Reset all enabled"), "") {
+                    self.profile.stage.fx_filter.reset_all();
+                    changed = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if seg_btn_sized(ui, [110.0, 26.0], true, tr(lang, "Xong · Đóng", "Done · Close"), "") {
+                        self.fx_filter_open = false;
+                    }
+                });
+            });
+        });
+
+        if changed {
+            self.deck.clear_filter_bags();
+            // If currently active shader was disabled, smoothly move to next enabled shader
+            let cur_sh_id = self.catalog.shaders[self.selected_shader_idx].id.clone();
+            if !self.profile.stage.fx_filter.is_shader_enabled(&cur_sh_id) {
+                let next_sh = self.draw_next_shader_from_bag(&cur_mood);
+                self.switch_shader_with_transition(next_sh, now);
+            }
+            self.store.save_if_changed_async(&self.profile);
+        }
+        if !open {
+            self.fx_filter_open = false;
+        }
+    }
+
+    fn render_video_export_modal(&mut self, ctx: &egui::Context) {
+        if !self.video_export_open {
+            return;
+        }
+        let lang = self.lang();
+        let is_en = lang == UiLang::En;
+        let mut open = self.video_export_open;
+        let is_rec = self.video_exporter.is_recording();
+        let export_state = self.video_exporter.state();
+        let ff_ok = self.video_exporter.is_ffmpeg_available();
+
+        egui::Window::new(tr(
+            lang,
+            "Xuất Video Ngoài (Ghi hình GPU Sân khấu · Không lag 60 FPS)",
+            "External Video Export (Zero-Stutter Async GPU Capture)",
+        ))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .fixed_size([620.0, 420.0])
+        .frame(
+            egui::Frame::window(&ctx.style())
+                .fill(egui::Color32::from_rgb(20, 22, 27))
+                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(56, 60, 72)))
+                .corner_radius(12.0)
+                .inner_margin(egui::Margin::same(14)),
+        )
+        .show(ctx, |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+
+            // 1) Engine Status Banner
+            well_tray(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if ff_ok {
+                        ui.label(
+                            egui::RichText::new(tr(
+                                lang,
+                                "● FFmpeg sẵn sàng (Async 3-slot GPU Readback)",
+                                "● FFmpeg ready (Async 3-slot GPU Readback)",
+                            ))
+                            .size(11.4)
+                            .strong()
+                            .color(COL_POSITIVE),
+                        );
+                    } else {
+                        ui.label(
+                            egui::RichText::new(tr(
+                                lang,
+                                "⚠ Chưa tìm thấy ffmpeg.exe (đặt vào D:\\AI-Rust-Hub\\tools\\ffmpeg\\bin hoặc cạnh file .exe)",
+                                "⚠ ffmpeg not found (install ffmpeg or place next to executable)",
+                            ))
+                            .size(11.2)
+                            .strong()
+                            .color(COL_DANGER_BRIGHT),
+                        );
+                    }
+                });
+            });
+
+            // 2) Format, Resolution, FPS, Quality (disabled while recording)
+            ui.add_enabled_ui(!is_rec, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(tr(lang, "Định dạng:", "Format:"))
+                            .size(11.5)
+                            .color(COL_INK_SEC),
+                    );
+                    for fmt in VideoExportFormat::ALL {
+                        if seg_btn(ui, self.profile.stage.video_export.format == fmt, fmt.label(is_en), "") {
+                            self.profile.stage.video_export.format = fmt;
+                        }
+                    }
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(tr(lang, "Độ phân giải:", "Resolution:"))
+                            .size(11.5)
+                            .color(COL_INK_SEC),
+                    );
+                    for res in VideoExportResolution::ALL {
+                        if seg_btn(ui, self.profile.stage.video_export.resolution == res, res.label(is_en), "") {
+                            self.profile.stage.video_export.resolution = res;
+                        }
+                    }
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(tr(lang, "Tốc độ khung hình:", "Framerate:"))
+                            .size(11.5)
+                            .color(COL_INK_SEC),
+                    );
+                    for fps in [60_u32, 30_u32] {
+                        let lbl = format!("{fps} FPS");
+                        if seg_btn(ui, self.profile.stage.video_export.fps == fps, &lbl, "") {
+                            self.profile.stage.video_export.fps = fps;
+                        }
+                    }
+                    ui.add_space(10.0);
+                    pro_switch(
+                        ui,
+                        &mut self.profile.stage.video_export.record_audio,
+                        tr(lang, "Ghi kèm âm thanh", "Record Audio"),
+                        "",
+                    );
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(tr(lang, "Chất lượng:", "Quality:"))
+                            .size(11.5)
+                            .color(COL_INK_SEC),
+                    );
+                    for q in VideoExportQuality::ALL {
+                        if seg_btn(ui, self.profile.stage.video_export.quality == q, q.label(is_en), "") {
+                            self.profile.stage.video_export.quality = q;
+                        }
+                    }
+                });
+
+                // Output Directory Row
+                let dir_display = VideoExporterManager::default_export_dir(&self.profile.stage.video_export.output_dir);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(tr(lang, "Thư mục lưu:", "Output folder:"))
+                            .size(11.5)
+                            .color(COL_INK_SEC),
+                    );
+                    ui.label(
+                        egui::RichText::new(dir_display.to_string_lossy().as_ref())
+                            .size(11.0)
+                            .monospace()
+                            .color(COL_INK),
+                    );
+                    if seg_btn(ui, false, tr(lang, "Chọn thư mục...", "Browse..."), "") {
+                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                            self.profile.stage.video_export.output_dir = dir.to_string_lossy().into_owned();
+                            self.store.save_if_changed_async(&self.profile);
+                        }
+                    }
+                });
+            });
+
+            // 3) Live Telemetry & Status Box
+            well_tray(ui, |ui| {
+                match &export_state {
+                    ExportState::Idle => {
+                        ui.label(
+                            egui::RichText::new(tr(
+                                lang,
+                                "Sẵn sàng ghi trực tiếp luồng GPU sân khấu (Shader + Chuyển cảnh + Post-FX + Video VJ + Hype HDR).",
+                                "Ready to capture live GPU stage output (Shaders + Transitions + Post-FX + Video VJ + HDR Hypes).",
+                            ))
+                            .size(11.2)
+                            .color(COL_INK_SEC),
+                        );
+                    }
+                    ExportState::Recording => {
+                        let secs = self.video_exporter.recording_elapsed_secs();
+                        let cap = self.video_exporter.captured_frames();
+                        let drp = self.video_exporter.dropped_frames();
+                        let (w, h) = self.video_exporter.active_dimensions().unwrap_or((1280, 720));
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "● {} {:02}:{:02} · {}×{} · {} {} · {} {}",
+                                tr(lang, "Đang ghi", "Recording"),
+                                (secs as u32) / 60,
+                                (secs as u32) % 60,
+                                w,
+                                h,
+                                cap,
+                                tr(lang, "khung", "frames"),
+                                drp,
+                                tr(lang, "bỏ qua", "dropped")
+                            ))
+                            .size(11.6)
+                            .strong()
+                            .color(COL_DANGER_BRIGHT),
+                        );
+                    }
+                    ExportState::Finalizing => {
+                        ui.label(
+                            egui::RichText::new(tr(
+                                lang,
+                                "⏳ Đang đóng gói video & ghép âm thanh (AAC/Opus)...",
+                                "⏳ Finalizing video & muxing audio (AAC/Opus)...",
+                            ))
+                            .size(11.5)
+                            .strong()
+                            .color(COL_CYAN),
+                        );
+                    }
+                    ExportState::Completed(path) => {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "✓ {}: {}",
+                                tr(lang, "Đã xuất thành công", "Exported successfully"),
+                                path.display()
+                            ))
+                            .size(11.2)
+                            .strong()
+                            .color(COL_POSITIVE),
+                        );
+                    }
+                    ExportState::Error(err) => {
+                        ui.label(
+                            egui::RichText::new(format!("⚠ {err}"))
+                                .size(11.2)
+                                .color(COL_DANGER_BRIGHT),
+                        );
+                    }
+                }
+            });
+
+            // 4) Action Buttons
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if is_rec {
+                    let stop_btn = egui::Button::new(
+                        egui::RichText::new(tr(lang, "■ Dừng & Xuất Video", "■ Stop & Save Video"))
+                            .size(12.0)
+                            .strong()
+                            .color(egui::Color32::WHITE),
+                    )
+                    .fill(COL_DANGER_BRIGHT)
+                    .corner_radius(7.0);
+                    if ui.add_sized([175.0, 30.0], stop_btn).clicked() {
+                        self.video_exporter.stop();
+                    }
+                } else {
+                    let rec_btn = egui::Button::new(
+                        egui::RichText::new(tr(lang, "● Bắt đầu ghi ngay", "● Start Recording"))
+                            .size(12.0)
+                            .strong()
+                            .color(egui::Color32::WHITE),
+                    )
+                    .fill(if ff_ok { COL_DANGER_SOLID } else { COL_RAISED })
+                    .corner_radius(7.0)
+                    .min_size(egui::vec2(160.0, 30.0));
+                    if ui.add_enabled(ff_ok, rec_btn).clicked() {
+                        let _ = self
+                            .video_exporter
+                            .start(&self.profile.stage.video_export, self.last_stage_px_size, None);
+                    }
+
+                    if ui
+                        .add_enabled(
+                            ff_ok,
+                            egui::Button::new(
+                                egui::RichText::new(tr(lang, "Ghi & Chọn tệp lưu...", "Record to file..."))
+                                    .size(11.5)
+                                    .color(COL_INK),
+                            )
+                            .fill(COL_RAISED)
+                            .corner_radius(7.0)
+                            .min_size(egui::vec2(150.0, 30.0)),
+                        )
+                        .clicked()
+                    {
+                        let ext = self.profile.stage.video_export.format.extension();
+                        if let Some(save_path) = rfd::FileDialog::new()
+                            .set_file_name(format!("kagura-vj-export.{ext}"))
+                            .add_filter("Video", &[ext])
+                            .save_file()
+                        {
+                            let _ = self.video_exporter.start(
+                                &self.profile.stage.video_export,
+                                self.last_stage_px_size,
+                                Some(save_path),
+                            );
+                        }
+                    }
+                }
+
+                let open_target = self
+                    .video_exporter
+                    .last_output_path
+                    .clone()
+                    .filter(|p| p.is_file())
+                    .unwrap_or_else(|| {
+                        let d = VideoExporterManager::default_export_dir(&self.profile.stage.video_export.output_dir);
+                        let _ = std::fs::create_dir_all(&d);
+                        d
+                    });
+                if seg_btn_sized(ui, [112.0, 30.0], false, tr(lang, "Mở thư mục", "Open folder"), "") {
+                    reveal_in_file_manager(&open_target);
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if seg_btn_sized(ui, [72.0, 30.0], false, tr(lang, "Đóng", "Close"), "") {
+                        self.video_export_open = false;
+                    }
+                });
+            });
+        });
+
+        if !open {
+            self.video_export_open = false;
+        }
+    }
+
     fn drive_optional_audit_screenshots(&mut self, ctx: &egui::Context) {
         let Some(out_dir) = self.audit_capture_dir.clone() else {
             return;
@@ -4851,7 +5687,8 @@ impl eframe::App for KaguraNativeApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let now = Instant::now();
         let raw_dt = now.duration_since(self.last_frame).as_secs_f32();
-        let dt = raw_dt.clamp(0.001, 0.1);
+        // Cap single-frame visual time step to 33ms (2 frames) so OS hiccups never cause visible motion teleports!
+        let dt = raw_dt.clamp(0.001, 0.033);
         self.last_frame = now;
         // Ignore artificial 180ms PNG-save stall right after an automated `--capture-5tabs` screenshot
         if !(self.audit_capture_dir.is_some() && raw_dt > 0.05) {
@@ -4899,6 +5736,8 @@ impl eframe::App for KaguraNativeApp {
             });
 
         self.render_about_modal(ctx);
+        self.render_fx_filter_modal(ctx, now);
+        self.render_video_export_modal(ctx);
         self.drive_optional_audit_screenshots(ctx);
 
         // Independent Multi-Monitor Stage Output Window (Zero WebView2, Zero Watermark, True Win32 F11 Borderless Fullscreen!)
@@ -4985,22 +5824,23 @@ impl eframe::App for KaguraNativeApp {
                         self.last_stage_px_size = [px_w, px_h];
                         self.paint_complete_stage_surface(ui, rect, &dsp, frame_id, [px_w, px_h], now);
                     });
-                let pace = if self.profile.stage.adaptive.target_fps == 30 {
-                    Duration::from_millis(33)
+                // Exact frame-budget pacing (with Win32 1ms timer resolution -> rock-solid 60.0 FPS without 31.25ms timer snaps!)
+                let target_dur = if self.profile.stage.adaptive.target_fps == 30 {
+                    Duration::from_micros(33_333)
                 } else {
-                    Duration::from_micros(16_300)
+                    Duration::from_micros(16_667)
                 };
-                vctx.request_repaint_after(pace);
+                vctx.request_repaint_after(target_dur.saturating_sub(now.elapsed()));
             });
         }
 
-        // Clean frame pacing (with vsync: false, prevents dual-swapchain DX12 FIFO VSync serialization deadlock!)
-        let ctrl_pace = if self.profile.stage.adaptive.target_fps == 30 {
-            Duration::from_millis(33)
+        // Exact frame-budget pacing (with vsync: false + Win32 timeBeginPeriod(1) -> zero 32 FPS timer drops!)
+        let ctrl_target = if self.profile.stage.adaptive.target_fps == 30 {
+            Duration::from_micros(33_333)
         } else {
-            Duration::from_micros(16_300)
+            Duration::from_micros(16_667)
         };
-        ctx.request_repaint_after(ctrl_pace);
+        ctx.request_repaint_after(ctrl_target.saturating_sub(now.elapsed()));
     }
 }
 
@@ -5132,7 +5972,39 @@ fn install_crash_log_hook() {
     }));
 }
 
+#[cfg(target_os = "windows")]
+struct WinHighResTimerGuard;
+
+#[cfg(target_os = "windows")]
+impl WinHighResTimerGuard {
+    fn acquire() -> Self {
+        #[link(name = "winmm")]
+        extern "system" {
+            fn timeBeginPeriod(u_period: u32) -> u32;
+        }
+        unsafe {
+            let _ = timeBeginPeriod(1);
+        }
+        Self
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for WinHighResTimerGuard {
+    fn drop(&mut self) {
+        #[link(name = "winmm")]
+        extern "system" {
+            fn timeEndPeriod(u_period: u32) -> u32;
+        }
+        unsafe {
+            let _ = timeEndPeriod(1);
+        }
+    }
+}
+
 fn main() -> eframe::Result<()> {
+    #[cfg(target_os = "windows")]
+    let _win_timer_guard = WinHighResTimerGuard::acquire();
     install_crash_log_hook();
     let app_icon = build_native_window_icon();
     let mut wgpu_options = egui_wgpu::WgpuConfiguration::default();
@@ -5165,7 +6037,7 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("KAGURA VJ v3.2.1 — Real-Time 60 FPS DJ/VJ Visual Engine")
+            .with_title("KAGURA VJ v3.3.0 — Real-Time 60 FPS DJ/VJ Visual Engine")
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([1180.0, 760.0])
             .with_icon((*app_icon).clone()),
@@ -5177,7 +6049,7 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
     eframe::run_native(
-        "KAGURA VJ v3.2.1",
+        "KAGURA VJ v3.3.0",
         options,
         Box::new(|cc| Ok(Box::new(KaguraNativeApp::new(cc)))),
     )
@@ -5195,6 +6067,7 @@ mod tests {
         let post_fx = build_post_fx_catalog();
         let drops = build_drop_impact_catalog();
         let mut deck = NonRepeatDeck::new_seeded(0xC0FF_EE42_1337_BEEF);
+        let all_on = EffectVisibilityFilter::default();
 
         // 1) Mood mode (44 unique shaders in Cyberpunk = 39 original + 5 DJ masters):
         //    44 consecutive switches must visit ALL 44 unique shaders without a single repeat!
@@ -5203,7 +6076,7 @@ mod tests {
         let mut seen_mood = HashSet::new();
         seen_mood.insert(cur_sh);
         for _ in 0..43 {
-            let next = deck.draw_shader(&catalog.shaders, "cyberpunk", 0, cur_sh);
+            let next = deck.draw_shader(&catalog.shaders, "cyberpunk", 0, cur_sh, &all_on);
             assert!(
                 seen_mood.insert(next),
                 "Mood shader `{}` repeated before exhausting all 44 unique mood shaders!",
@@ -5221,7 +6094,7 @@ mod tests {
         let mut seen_all = HashSet::new();
         seen_all.insert(cur_all);
         for _ in 0..60 {
-            let next = deck_all.draw_shader(&catalog.shaders, "euphoric", 1, cur_all);
+            let next = deck_all.draw_shader(&catalog.shaders, "euphoric", 1, cur_all, &all_on);
             assert!(
                 seen_all.insert(next),
                 "All-mode shader `{}` repeated prematurely!",
@@ -5268,7 +6141,7 @@ mod tests {
         // 4) Auto Drop Impact FX (53 concrete Drop FX excluding `auto`): 25 consecutive triggers never repeat!
         let mut seen_drops = HashSet::new();
         for _ in 0..25 {
-            let d_idx = deck.draw_drop_impact(&drops);
+            let d_idx = deck.draw_drop_impact(&drops, &all_on);
             assert_ne!(drops[d_idx].id, "auto");
             assert!(seen_drops.insert(d_idx), "Drop impact `{}` repeated prematurely!", drops[d_idx].id);
         }
@@ -5277,13 +6150,47 @@ mod tests {
         let mut cur_tr = 0;
         let mut cur_pfx = 0;
         for _ in 0..20 {
-            let n_tr = deck.draw_transition(&transitions, "action", cur_tr);
+            let n_tr = deck.draw_transition(&transitions, "action", cur_tr, &all_on);
             assert_ne!(n_tr, cur_tr);
             cur_tr = n_tr;
 
             let n_pfx = deck.draw_post_fx(&post_fx, "pfx_all", cur_pfx, |_| true);
             assert_ne!(n_pfx, cur_pfx);
             cur_pfx = n_pfx;
+        }
+    }
+
+    #[test]
+    fn effect_visibility_filter_strictly_excludes_disabled_effects() {
+        let catalog = ShaderCatalogData::load_embedded();
+        let transitions = build_transition_catalog();
+        let drops = build_drop_impact_catalog();
+        let mut deck = NonRepeatDeck::new_seeded(0xABCD_1234_5678_9999);
+
+        let mut filter = EffectVisibilityFilter::default();
+        // Disable all cyberpunk shaders except cyberpunk_01 and cyberpunk_02
+        for s in &catalog.shaders {
+            if s.mood == "cyberpunk" && s.id != "cyberpunk_01" && s.id != "cyberpunk_02" {
+                filter.disabled_shaders.insert(s.id.clone());
+            }
+        }
+        filter.disabled_transitions.insert("crossfade".to_owned());
+        filter.disabled_drop_impacts.insert(drops[1].id.clone());
+
+        let mut cur = 0usize;
+        for _ in 0..12 {
+            cur = deck.draw_shader(&catalog.shaders, "cyberpunk", 0, cur, &filter);
+            assert!(
+                catalog.shaders[cur].id == "cyberpunk_01" || catalog.shaders[cur].id == "cyberpunk_02",
+                "disabled shader leaked through filter: {}",
+                catalog.shaders[cur].id
+            );
+        }
+        for _ in 0..15 {
+            let tr = deck.draw_transition(&transitions, "cyberpunk", 0, &filter);
+            assert_ne!(transitions[tr].id, "crossfade", "disabled transition leaked!");
+            let dr = deck.draw_drop_impact(&drops, &filter);
+            assert_ne!(drops[dr].id, drops[1].id, "disabled drop impact leaked!");
         }
     }
 

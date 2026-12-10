@@ -785,6 +785,7 @@ impl DspProcessor {
     /// Pushes mono `f32` PCM samples into the 2048-sample sliding window and sample-accurate
     /// Kick-Only transient detector (`0.0 ms` window latency).
     pub fn push_samples(&mut self, samples: &[f32]) {
+        crate::video_exporter::tap_audio_samples_for_export(samples, self.sample_rate);
         let max_tail = FFT_SIZE * 4;
         let trans_slice = if samples.len() > max_tail {
             &samples[samples.len() - max_tail..]

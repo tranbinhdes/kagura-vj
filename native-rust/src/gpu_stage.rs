@@ -27,6 +27,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::video_deck::{VideoFramePacket, VIDEO_FRAME_H, VIDEO_FRAME_W};
+use crate::video_exporter::ExportCaptureTap;
 
 const SHADERS_JSON: &str = include_str!("shaders_data.json");
 
@@ -1490,6 +1491,146 @@ impl ShaderReadyHandle {
     pub fn set_transition_active(&self, active: bool) {
         self.transition_active.store(active, Ordering::Relaxed);
     }
+
+    /// Prioritizes a small batch of shaders (e.g. newly selected Mood) ahead of the background queue.
+    pub fn prioritize_batch(&self, shaders: &[Arc<ShaderEntry>]) {
+        let guard = self.pipelines.lock();
+        let mut sent = 0usize;
+        for sh in shaders {
+            if !guard.contains_key(sh.pipeline_key()) {
+                let _ = self.urgent_tx.send(Arc::clone(sh));
+                sent += 1;
+                if sent >= 6 {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+enum ExportSlotState {
+    Idle,
+    PendingCopy,
+    Mapping(Arc<AtomicBool>),
+}
+
+struct ExportReadbackSlot {
+    buf: wgpu::Buffer,
+    state: ExportSlotState,
+}
+
+/// Lazy 3-slot asynchronous GPU readback ring for zero-stutter external MP4/WebM/MOV export.
+/// Uses `0` VRAM when not recording and NEVER calls `device.poll(Maintain::Wait)` on the render thread!
+struct ExportReadbackRing {
+    width: u32,
+    height: u32,
+    padded_bpr: u32,
+    tex: wgpu::Texture,
+    view: wgpu::TextureView,
+    slots: [ExportReadbackSlot; 3],
+}
+
+impl ExportReadbackRing {
+    fn create(device: &wgpu::Device, width: u32, height: u32) -> Self {
+        let w = width.clamp(320, 3840);
+        let h = height.clamp(180, 2160);
+        let unpadded = w * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bpr = unpadded.div_ceil(align) * align;
+
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("kagura_export_rgba_tex"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let buf_size = u64::from(padded_bpr) * u64::from(h);
+        let make_slot = |idx: usize| ExportReadbackSlot {
+            buf: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(match idx {
+                    0 => "kagura_export_rb_0",
+                    1 => "kagura_export_rb_1",
+                    _ => "kagura_export_rb_2",
+                }),
+                size: buf_size,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            }),
+            state: ExportSlotState::Idle,
+        };
+
+        Self {
+            width: w,
+            height: h,
+            padded_bpr,
+            tex,
+            view,
+            slots: [make_slot(0), make_slot(1), make_slot(2)],
+        }
+    }
+
+    fn poll_and_harvest(&mut self, device: &wgpu::Device, tap: &ExportCaptureTap) {
+        // 1) Kick off non-blocking map_async on any slot copied during the previous submitted frame
+        for slot in &mut self.slots {
+            if matches!(slot.state, ExportSlotState::PendingCopy) {
+                let ready = Arc::new(AtomicBool::new(false));
+                let ready_cb = Arc::clone(&ready);
+                slot.buf.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+                    if res.is_ok() {
+                        ready_cb.store(true, Ordering::Release);
+                    }
+                });
+                slot.state = ExportSlotState::Mapping(ready);
+            }
+        }
+
+        // 2) Single non-blocking poll (~0.005 ms) to complete ready GPU DMA transfers
+        device.poll(wgpu::Maintain::Poll);
+
+        // 3) Harvest any mapped slots and push tightly packed RGBA frames to the encoder thread
+        let row_bytes = (self.width * 4) as usize;
+        let padded = self.padded_bpr as usize;
+        let h = self.height as usize;
+        for slot in &mut self.slots {
+            let is_ready = match &slot.state {
+                ExportSlotState::Mapping(flag) => flag.load(Ordering::Acquire),
+                _ => false,
+            };
+            if is_ready {
+                {
+                    let mapped = slot.buf.slice(..).get_mapped_range();
+                    let mut frame = Vec::with_capacity(row_bytes * h);
+                    if padded == row_bytes {
+                        frame.extend_from_slice(&mapped[..row_bytes * h]);
+                    } else {
+                        for y in 0..h {
+                            let start = y * padded;
+                            frame.extend_from_slice(&mapped[start..start + row_bytes]);
+                        }
+                    }
+                    tap.send_frame_nonblocking(frame);
+                }
+                slot.buf.unmap();
+                slot.state = ExportSlotState::Idle;
+            }
+        }
+    }
+
+    fn find_idle_slot(&self) -> Option<usize> {
+        self.slots
+            .iter()
+            .position(|s| matches!(s.state, ExportSlotState::Idle))
+    }
 }
 
 pub struct KaguraGpuState {
@@ -1520,6 +1661,8 @@ pub struct KaguraGpuState {
     lin_sampler: wgpu::Sampler,
     post_pipeline: wgpu::RenderPipeline,
     blit_pipeline: wgpu::RenderPipeline,
+    export_blit_pipeline: wgpu::RenderPipeline,
+    export_ring: Option<ExportReadbackRing>,
     targets: OffscreenTargets,
 
     // Frame deduplication so Preview + Stage share 1 render pass per frame!
@@ -1856,6 +1999,32 @@ impl KaguraGpuState {
             cache: None,
         });
 
+        let export_blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("kagura_export_blit_pipeline"),
+            layout: Some(&blit_pl),
+            vertex: wgpu::VertexState {
+                module: &blit_vert_module,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &blit_mod,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
         let targets = OffscreenTargets::create(
             device,
             640,
@@ -1893,6 +2062,8 @@ impl KaguraGpuState {
             lin_sampler,
             post_pipeline,
             blit_pipeline,
+            export_blit_pipeline,
+            export_ring: None,
             targets,
             last_rendered_frame_id: 0,
             last_rendered_shader_a_key: String::new(),
@@ -1919,6 +2090,19 @@ impl KaguraGpuState {
         let _ = thread::Builder::new()
             .name("kagura-gpu-prewarm".into())
             .spawn(move || {
+                // Lower background PSO compiler thread priority on Windows so it NEVER preempts live 60 FPS rendering or audio DSP!
+                #[cfg(target_os = "windows")]
+                {
+                    #[link(name = "kernel32")]
+                    extern "system" {
+                        fn GetCurrentThread() -> *mut std::ffi::c_void;
+                        fn SetThreadPriority(h_thread: *mut std::ffi::c_void, n_priority: i32) -> i32;
+                    }
+                    unsafe {
+                        // THREAD_PRIORITY_BELOW_NORMAL (-1)
+                        let _ = SetThreadPriority(GetCurrentThread(), -1);
+                    }
+                }
                 let mut seen = HashSet::with_capacity(280);
                 let mut bg_iter = shaders.into_iter();
                 loop {
@@ -1948,8 +2132,8 @@ impl KaguraGpuState {
                         let compiled =
                             compile_single_shader_pipeline(&device, &pl, &vert, hdr_fmt, &key, &sh.fragment_source);
                         pipes.lock().insert(key, compiled);
-                        // Gentle 28ms idle pacing so GPU driver PSO thread never stalls live 60 FPS presentation
-                        thread::sleep(std::time::Duration::from_millis(28));
+                        // Calm 140ms idle pacing at below-normal priority so GPU driver PSO thread never causes micro-stutters!
+                        thread::sleep(std::time::Duration::from_millis(140));
                     } else {
                         // All 268 background shaders are prewarmed; sleep waiting for any future urgent requests
                         match rx.recv() {
@@ -2044,6 +2228,7 @@ fn compile_single_shader_pipeline(
     es300_src: &str,
 ) -> Option<Arc<wgpu::RenderPipeline>> {
     let glsl_450 = convert_es300_to_vk450(es300_src);
+    // Single combined Validation error scope (halves driver sync points vs 2 separate scopes!)
     device.push_error_scope(wgpu::ErrorFilter::Validation);
     let frag_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(key),
@@ -2053,11 +2238,6 @@ fn compile_single_shader_pipeline(
             defines: Default::default(),
         },
     });
-    if pollster_block_on_opt(device.pop_error_scope()).is_some() {
-        return None;
-    }
-
-    device.push_error_scope(wgpu::ErrorFilter::Validation);
     let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(key),
         layout: Some(layout),
@@ -2119,6 +2299,8 @@ pub struct StagePaintCallback {
     pub post: PostCompositeUniforms,
     pub audio_bytes: [u8; 128],
     pub video_frame: Option<Arc<VideoFramePacket>>,
+    pub export_tap: Option<ExportCaptureTap>,
+    pub export_capture_due: bool,
 }
 
 impl egui_wgpu::CallbackTrait for StagePaintCallback {
@@ -2174,11 +2356,13 @@ impl egui_wgpu::CallbackTrait for StagePaintCallback {
         ua.time_res[3] = fh;
         queue.write_buffer(&state.uniform_buf_a, 0, bytemuck::bytes_of(&ua));
 
-        if let Some((_, ub_in)) = &self.shader_b {
-            let mut ub = *ub_in;
-            ub.time_res[2] = fw;
-            ub.time_res[3] = fh;
-            queue.write_buffer(&state.uniform_buf_b, 0, bytemuck::bytes_of(&ub));
+        if need_capture_b && !can_fast_copy_b {
+            if let Some((_, ub_in)) = &self.shader_b {
+                let mut ub = *ub_in;
+                ub.time_res[2] = fw;
+                ub.time_res[3] = fh;
+                queue.write_buffer(&state.uniform_buf_b, 0, bytemuck::bytes_of(&ub));
+            }
         }
 
         let mut post_u = self.post;
@@ -2312,6 +2496,70 @@ impl egui_wgpu::CallbackTrait for StagePaintCallback {
             rpass.set_pipeline(&state.post_pipeline);
             rpass.set_bind_group(0, &state.targets.post_bind_group, &[]);
             rpass.draw(0..3, 0..1);
+        }
+
+        // Pass 3 (Optional, 0 overhead when idle): Async GPU Export Blit + Non-Blocking Ring Readback
+        if let Some(tap) = &self.export_tap {
+            let need_new = state
+                .export_ring
+                .as_ref()
+                .is_none_or(|r| r.width != tap.width || r.height != tap.height);
+            if need_new {
+                state.export_ring = Some(ExportReadbackRing::create(device, tap.width, tap.height));
+            }
+            if let Some(ring) = &mut state.export_ring {
+                ring.poll_and_harvest(device, tap);
+                if self.export_capture_due {
+                    if let Some(slot_idx) = ring.find_idle_slot() {
+                        {
+                            let mut rpass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                label: Some("kagura_pass_export_blit"),
+                                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                    view: &ring.view,
+                                    resolve_target: None,
+                                    ops: wgpu::Operations {
+                                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                        store: wgpu::StoreOp::Store,
+                                    },
+                                })],
+                                depth_stencil_attachment: None,
+                                timestamp_writes: None,
+                                occlusion_query_set: None,
+                            });
+                            rpass.set_pipeline(&state.export_blit_pipeline);
+                            rpass.set_bind_group(0, &state.targets.blit_bind_group, &[]);
+                            rpass.draw(0..3, 0..1);
+                        }
+                        enc.copy_texture_to_buffer(
+                            wgpu::TexelCopyTextureInfo {
+                                texture: &ring.tex,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d::ZERO,
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            wgpu::TexelCopyBufferInfo {
+                                buffer: &ring.slots[slot_idx].buf,
+                                layout: wgpu::TexelCopyBufferLayout {
+                                    offset: 0,
+                                    bytes_per_row: Some(ring.padded_bpr),
+                                    rows_per_image: Some(ring.height),
+                                },
+                            },
+                            wgpu::Extent3d {
+                                width: ring.width,
+                                height: ring.height,
+                                depth_or_array_layers: 1,
+                            },
+                        );
+                        ring.slots[slot_idx].state = ExportSlotState::PendingCopy;
+                    } else {
+                        tap.dropped_frames.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        } else if state.export_ring.is_some() {
+            // Release export staging VRAM immediately once recording stops!
+            state.export_ring = None;
         }
 
         vec![enc.finish()]

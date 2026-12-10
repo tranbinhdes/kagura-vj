@@ -9,7 +9,6 @@
 //! - **7 Crowd Callout Text Pads** (`Q W E R T`, `H`, `;`) are **strictly DJ Manual-Only**
 //!   (`CrowdHypeId::is_text_callout() == true`): Auto-Hype / Drop Impact NEVER auto-triggers text callouts!
 
-use std::sync::Arc;
 use std::time::Instant;
 
 use eframe::egui;
@@ -521,47 +520,21 @@ fn paint_crisp_banner(
     if alpha <= 0.02 {
         return;
     }
-    let font = egui::FontId::proportional(font_size);
+    // Quantize rasterized FontId to 4px buckets + GPU-scale vertices -> ZERO font-atlas thrashing on hype slams!
+    let base_size = ((font_size / 4.0).round() * 4.0).clamp(12.0, 192.0);
+    let dyn_scale = (font_size / base_size).clamp(0.75, 1.45);
+    let font = egui::FontId::proportional(base_size);
     let galley = painter.layout_no_wrap(text.to_owned(), font, egui::Color32::WHITE);
-    let base_tl = pos - galley.size() * 0.5;
-    let shadow = with_alpha(egui::Color32::from_rgb(3, 5, 12), 0.72 * alpha);
-    let obsidian = with_alpha(egui::Color32::from_rgb(4, 6, 15), 0.96 * alpha);
     let r = (font_size * 0.052).clamp(1.6, 4.4);
-    let ext = (r * 1.18).clamp(1.8, 5.2);
-
-    painter.add(egui::Shape::galley_with_override_text_color(
-        base_tl + egui::vec2(ext, ext * 0.85),
-        Arc::clone(&galley),
-        with_alpha(accent, 0.85 * alpha),
-    ));
-    painter.add(egui::Shape::galley_with_override_text_color(
-        base_tl + egui::vec2(0.0, ext * 1.45),
-        Arc::clone(&galley),
-        shadow,
-    ));
-
-    let rd = r * 0.72;
-    for (dx, dy) in [
-        (-r, 0.0),
-        (r, 0.0),
-        (0.0, -r),
-        (0.0, r),
-        (-rd, -rd),
-        (rd, -rd),
-        (-rd, rd),
-        (rd, rd),
-    ] {
-        painter.add(egui::Shape::galley_with_override_text_color(
-            base_tl + egui::vec2(dx, dy),
-            Arc::clone(&galley),
-            obsidian,
-        ));
-    }
-    painter.add(egui::Shape::galley_with_override_text_color(
-        base_tl,
-        galley,
+    crate::text_logo_fx::paint_contour_galley_scaled(
+        painter,
+        pos,
+        &galley,
         with_alpha(egui::Color32::WHITE, alpha),
-    ));
+        r,
+        Some(with_alpha(accent, 0.85 * alpha)),
+        dyn_scale,
+    );
 }
 
 /// Renders ONLY the 7 DJ-Manual Text Callout pads as crisp vector typography (all 13 visual/lighting/pyro/anime

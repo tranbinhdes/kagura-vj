@@ -1549,24 +1549,32 @@ impl AiDirectorManager {
     }
 
     /// Updates `AiEngineConfig`, auto-resolving `ollama_model` when needed, and returns refreshed status.
+    /// Skips the 350ms Ollama TCP probe when switching to EmbeddedNeural or AcousticFast!
     pub fn set_config(&self, mut config: AiEngineConfig) -> AiModelStatus {
-        let live_tags = probe_ollama_tags(PROBE_CONNECT_TIMEOUT);
-        let offline_tags = if live_tags.is_none() {
+        let need_ollama_probe = config.backend == AiBackendMode::OllamaLocal;
+        let live_tags = if need_ollama_probe {
+            probe_ollama_tags(PROBE_CONNECT_TIMEOUT)
+        } else {
+            None
+        };
+        let offline_tags = if need_ollama_probe && live_tags.is_none() {
             discover_offline_ollama_models()
         } else {
             Vec::new()
         };
 
         let mut inner = self.inner.lock();
-        if let Some(tags) = live_tags {
-            inner.ollama_reachable = true;
-            if !tags.is_empty() {
-                inner.available_models = tags;
-            }
-        } else {
-            inner.ollama_reachable = false;
-            if !offline_tags.is_empty() {
-                inner.available_models = offline_tags;
+        if need_ollama_probe {
+            if let Some(tags) = live_tags {
+                inner.ollama_reachable = true;
+                if !tags.is_empty() {
+                    inner.available_models = tags;
+                }
+            } else {
+                inner.ollama_reachable = false;
+                if !offline_tags.is_empty() {
+                    inner.available_models = offline_tags;
+                }
             }
         }
 
