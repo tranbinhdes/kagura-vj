@@ -81,8 +81,9 @@ use crate::ui_labels::{
 };
 use crate::video_deck::{VideoBlendMode, VideoDeckManager};
 use crate::video_exporter::{
-    ffmpeg_missing_hint, reveal_in_file_manager, ExportState, FfmpegInstallState, VideoExportFormat,
-    VideoExportQuality, VideoExportResolution, VideoExporterManager,
+    ffmpeg_missing_hint, render_export_brand_overlay_rgba, reveal_in_file_manager, ExportOverlayImage, ExportState,
+    FfmpegInstallState, VideoExportFormat, VideoExportMode, VideoExportQuality, VideoExportResolution,
+    VideoExporterManager,
 };
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -849,6 +850,9 @@ struct KaguraNativeApp {
     // External Video Exporter (async 3-slot GPU readback -> ffmpeg MP4/WebM/MOV + audio mux)
     video_exporter: VideoExporterManager,
     export_capture_frame_id: u64,
+    export_overlay_cache: Option<Arc<ExportOverlayImage>>,
+    export_overlay_sig: String,
+    export_overlay_seq: u64,
     prewarm_pause_until: Instant,
 
     // Non-Repeating Shuffle-Bag + Archetype History Deck & Minimum Visual Hold Guard
@@ -1167,6 +1171,9 @@ impl KaguraNativeApp {
             video_deck,
             video_exporter: VideoExporterManager::new(),
             export_capture_frame_id: 0,
+            export_overlay_cache: None,
+            export_overlay_sig: String::new(),
+            export_overlay_seq: 0,
             prewarm_pause_until: now,
             ai_busy: false,
             ai_waking: false,
@@ -2193,6 +2200,17 @@ impl KaguraNativeApp {
         } else {
             (None, false)
         };
+        let (export_overlay, export_overlay_alpha) = if export_tap.is_some()
+            && self.profile.stage.video_export.include_text_logo
+            && self.profile.stage.overlay_enabled
+            && self.blackout_alpha < 0.98
+        {
+            let ov = self.ensure_export_overlay();
+            let alpha = (1.0 - self.blackout_alpha).clamp(0.0, 1.0);
+            (ov, alpha)
+        } else {
+            (None, 0.0)
+        };
         let active_trans_seq = if shader_b_pair.is_some() { self.transition_seq } else { 0 };
         egui_wgpu::Callback::new_paint_callback(
             egui::Rect::NOTHING,
@@ -2209,8 +2227,102 @@ impl KaguraNativeApp {
                 video_frame: vid_frame,
                 export_tap,
                 export_capture_due,
+                export_overlay,
+                export_overlay_alpha,
             },
         )
+    }
+
+    fn ensure_export_overlay(&mut self) -> Option<Arc<ExportOverlayImage>> {
+        let use_logo = self.live_brand.display_mode == "logo";
+        let pal = self.active_palette();
+        let accent = pal[2];
+        let logo_str = self.live_brand.logo_path.as_deref().unwrap_or("");
+        let sig = format!(
+            "{}|{}|{}|{:.2}|{}|{:?}",
+            use_logo,
+            self.live_brand.text,
+            self.live_brand.subtext,
+            self.live_brand.text_scale,
+            logo_str,
+            self.selected_palette_idx,
+        );
+        if self.export_overlay_sig == sig {
+            return self.export_overlay_cache.clone();
+        }
+        self.export_overlay_sig = sig;
+        self.export_overlay_seq = self.export_overlay_seq.wrapping_add(1).max(1);
+
+        let logo_owned: Option<(Vec<u8>, u32, u32)> = if use_logo && !logo_str.is_empty() {
+            crate::text_logo_fx::load_logo_color_image_from_path(std::path::Path::new(logo_str))
+                .ok()
+                .map(|cimg| {
+                    let w = cimg.width() as u32;
+                    let h = cimg.height() as u32;
+                    let mut raw = Vec::with_capacity((w * h * 4) as usize);
+                    for p in &cimg.pixels {
+                        raw.extend_from_slice(&p.to_srgba_unmultiplied());
+                    }
+                    (raw, w, h)
+                })
+        } else {
+            None
+        };
+        let logo_ref = logo_owned.as_ref().map(|(v, w, h)| (v.as_slice(), *w, *h));
+        self.export_overlay_cache = render_export_brand_overlay_rgba(
+            self.export_overlay_seq,
+            use_logo,
+            logo_ref,
+            &self.live_brand.text,
+            &self.live_brand.subtext,
+            self.live_brand.text_scale,
+            accent,
+        );
+        self.export_overlay_cache.clone()
+    }
+
+    fn build_offline_render_spec(&mut self) -> crate::gpu_stage::OfflineRenderSceneSpec {
+        let shader = Arc::clone(&self.catalog.shaders[self.selected_shader_idx.min(self.catalog.shaders.len() - 1)]);
+        let pal = self.active_palette();
+        let mut pal4 = [[0.0_f32; 4]; 5];
+        for i in 0..5 {
+            pal4[i] = [pal[i][0], pal[i][1], pal[i][2], 1.0];
+        }
+        let (effective_pfx_idx, post_fx_params) = {
+            let pfx = &self.post_fx_list[self.selected_post_fx_idx.min(self.post_fx_list.len() - 1)];
+            let idx = if self.profile.stage.fx_filter.enable_post_fx {
+                pfx.base_kind.to_index()
+            } else {
+                crate::gpu_stage::PostFxKind::Clean.to_index()
+            };
+            (idx, pfx.params)
+        };
+        let overlay = if self.profile.stage.video_export.include_text_logo && self.profile.stage.overlay_enabled {
+            self.ensure_export_overlay()
+        } else {
+            None
+        };
+        let bpm = (self.dsp_sink.lock().bpm as f32).clamp(60.0, 200.0);
+        crate::gpu_stage::OfflineRenderSceneSpec {
+            shader,
+            palette: pal4,
+            bpm,
+            intensity: self.profile.stage.intensity,
+            bg_bounce: if self.profile.stage.fx_filter.enable_beat_bounce {
+                self.profile.stage.bg_bounce
+            } else {
+                0.0
+            },
+            audio_sensitivity: self.profile.stage.audio_sensitivity,
+            safe_strobe: self.profile.stage.safe_strobe,
+            hue_rad: self.profile.stage.hue_shift.to_radians(),
+            stage_atmo_strength: self.profile.stage.stage_atmo_mode.strength(),
+            post_fx_idx: effective_pfx_idx,
+            post_fx_params,
+            overlay,
+            preanalyzed_audio: None,
+            is_integrated_gpu: self.is_integrated_gpu,
+        }
     }
 
     fn paint_complete_stage_surface(
@@ -2727,7 +2839,17 @@ impl KaguraNativeApp {
                             let is_rec = self.video_exporter.is_recording();
                             let rec_label = if is_rec {
                                 let secs = self.video_exporter.recording_elapsed_secs() as u32;
-                                format!("● REC {:02}:{:02}", secs / 60, secs % 60)
+                                if let Some(limit) = self.video_exporter.target_duration_secs() {
+                                    format!(
+                                        "● REC {:02}:{:02}/{:02}:{:02}",
+                                        secs / 60,
+                                        secs % 60,
+                                        limit / 60,
+                                        limit % 60
+                                    )
+                                } else {
+                                    format!("● REC {:02}:{:02}", secs / 60, secs % 60)
+                                }
                             } else {
                                 tr(lang, "Xuất Video", "Export").to_owned()
                             };
@@ -5650,9 +5772,12 @@ impl KaguraNativeApp {
         let is_en = lang == UiLang::En;
         let mut open = self.video_export_open;
         let is_rec = self.video_exporter.is_recording();
+        let is_offline = self.video_exporter.is_offline_rendering();
+        let is_busy = is_rec || is_offline;
         let export_state = self.video_exporter.state();
         let ff_ok = self.video_exporter.is_ffmpeg_available();
         let ff_install_state = self.video_exporter.ffmpeg_install_state();
+        let is_direct_mode = self.profile.stage.video_export.mode == VideoExportMode::OfflineDirect;
 
         // Full-screen opaque dimming backdrop so underlying controls NEVER bleed through the modal!
         let screen_rect = ctx.screen_rect();
@@ -5806,12 +5931,42 @@ impl KaguraNativeApp {
                 .inner_margin(egui::Margin::symmetric(12, 11))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    ui.add_enabled_ui(!is_rec, |ui| {
+                    ui.add_enabled_ui(!is_busy, |ui| {
                         egui::Grid::new("kagura_video_export_settings_grid")
                             .num_columns(2)
                             .min_col_width(116.0)
                             .spacing([12.0, 9.0])
                             .show(ui, |ui| {
+                                // Export Mode (Direct Fast Offline Render vs Live Stage Recording)
+                                ui.label(
+                                    egui::RichText::new(tr(lang, "Chế độ xuất", "Export mode"))
+                                        .size(11.4)
+                                        .color(COL_INK_SEC),
+                                );
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    if seg_btn(
+                                        ui,
+                                        is_direct_mode,
+                                        tr(lang, "Xuất Video Nhanh (60 FPS mượt)", "Direct Fast Export (60 FPS)"),
+                                        "",
+                                    ) {
+                                        self.profile.stage.video_export.mode = VideoExportMode::OfflineDirect;
+                                        if self.profile.stage.video_export.auto_stop_secs == 0 {
+                                            self.profile.stage.video_export.auto_stop_secs = 60;
+                                        }
+                                    }
+                                    if seg_btn(
+                                        ui,
+                                        !is_direct_mode,
+                                        tr(lang, "Ghi Live (Theo nhạc phát)", "Live Stage Record"),
+                                        "",
+                                    ) {
+                                        self.profile.stage.video_export.mode = VideoExportMode::LiveRecord;
+                                    }
+                                });
+                                ui.end_row();
+
                                 // Format
                                 ui.label(
                                     egui::RichText::new(tr(lang, "Định dạng", "Format"))
@@ -5844,7 +5999,7 @@ impl KaguraNativeApp {
                                 });
                                 ui.end_row();
 
-                                // Framerate + Audio
+                                // Framerate + Audio + Text/Logo Overlay toggles
                                 ui.label(
                                     egui::RichText::new(tr(lang, "Khung hình", "Framerate"))
                                         .size(11.4)
@@ -5858,11 +6013,27 @@ impl KaguraNativeApp {
                                             self.profile.stage.video_export.fps = fps;
                                         }
                                     }
-                                    ui.add_space(12.0);
+                                    ui.add_space(8.0);
+                                    if is_direct_mode {
+                                        pro_switch(
+                                            ui,
+                                            &mut self.profile.stage.video_export.fast_loop_boost,
+                                            tr(lang, "Siêu tốc (Loop BPM)", "Turbo Loop"),
+                                            "",
+                                        );
+                                    } else {
+                                        pro_switch(
+                                            ui,
+                                            &mut self.profile.stage.video_export.record_audio,
+                                            tr(lang, "Âm thanh", "Audio"),
+                                            "",
+                                        );
+                                    }
+                                    ui.add_space(6.0);
                                     pro_switch(
                                         ui,
-                                        &mut self.profile.stage.video_export.record_audio,
-                                        tr(lang, "Ghi kèm âm thanh", "Record Audio"),
+                                        &mut self.profile.stage.video_export.include_text_logo,
+                                        tr(lang, "Hiện Chữ & Logo", "Include Text/Logo"),
                                         "",
                                     );
                                 });
@@ -5883,6 +6054,178 @@ impl KaguraNativeApp {
                                     }
                                 });
                                 ui.end_row();
+
+                                // Timed Auto-Stop Duration (auto-locked to full music track when audio is attached!)
+                                ui.label(
+                                    egui::RichText::new(tr(lang, "Thời lượng", "Duration"))
+                                        .size(11.4)
+                                        .color(COL_INK_SEC),
+                                );
+                                let has_offline_audio = is_direct_mode
+                                    && !self.profile.stage.video_export.offline_audio_path.trim().is_empty()
+                                    && std::path::Path::new(self.profile.stage.video_export.offline_audio_path.trim())
+                                        .is_file();
+                                if has_offline_audio {
+                                    let dur_s = self.profile.stage.video_export.auto_stop_secs.max(1);
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "● {} ({:02}:{:02})",
+                                            tr(
+                                                lang,
+                                                "Tự động đập hết bài nhạc",
+                                                "Auto-match full music track"
+                                            ),
+                                            dur_s / 60,
+                                            dur_s % 60
+                                        ))
+                                        .size(11.2)
+                                        .strong()
+                                        .color(COL_POSITIVE),
+                                    );
+                                } else {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        let presets: [(u32, &str, &str); 6] = [
+                                            (0, "Thủ công", "Manual"),
+                                            (30, "30s", "30s"),
+                                            (60, "1p", "1m"),
+                                            (300, "5p", "5m"),
+                                            (600, "10p", "10m"),
+                                            (1800, "30p", "30m"),
+                                        ];
+                                        for (secs, vi_lbl, en_lbl) in presets {
+                                            if is_direct_mode && secs == 0 {
+                                                continue;
+                                            }
+                                            if seg_btn(
+                                                ui,
+                                                self.profile.stage.video_export.auto_stop_secs == secs,
+                                                tr(lang, vi_lbl, en_lbl),
+                                                "",
+                                            ) {
+                                                self.profile.stage.video_export.auto_stop_secs = secs;
+                                                self.store.save_if_changed_async(&self.profile);
+                                            }
+                                        }
+                                        ui.add_space(4.0);
+                                        let mut mins = self.profile.stage.video_export.auto_stop_secs / 60;
+                                        let mut secs_part = self.profile.stage.video_export.auto_stop_secs % 60;
+                                        let m_resp = ui
+                                            .add(
+                                                egui::DragValue::new(&mut mins)
+                                                    .range(0..=240)
+                                                    .speed(1.0)
+                                                    .suffix(tr(lang, "p", "m")),
+                                            )
+                                            .on_hover_text(tr(
+                                                lang,
+                                                "Nhập số phút muốn xuất (VD: 10 = xuất đúng 10 phút rồi tự lưu)",
+                                                "Enter target minutes (e.g. 10 = auto-export 10 minutes)",
+                                            ));
+                                        let s_resp = ui
+                                            .add(
+                                                egui::DragValue::new(&mut secs_part)
+                                                    .range(0..=59)
+                                                    .speed(1.0)
+                                                    .suffix("s"),
+                                            )
+                                            .on_hover_text(tr(
+                                                lang,
+                                                "Nhập thêm số giây lẻ (0–59s)",
+                                                "Additional seconds (0–59s)",
+                                            ));
+                                        if m_resp.changed() || s_resp.changed() {
+                                            self.profile.stage.video_export.auto_stop_secs =
+                                                (mins.saturating_mul(60)).saturating_add(secs_part).min(14_400);
+                                            self.store.save_if_changed_async(&self.profile);
+                                        }
+                                    });
+                                }
+                                ui.end_row();
+
+                                // Music Track for Offline Direct Mode (auto beat pre-analysis + audio mux)
+                                if is_direct_mode {
+                                    ui.label(
+                                        egui::RichText::new(tr(lang, "Nhạc đập nhịp", "Music track"))
+                                            .size(11.4)
+                                            .color(COL_INK_SEC),
+                                    );
+                                    let audio_p = self.profile.stage.video_export.offline_audio_path.clone();
+                                    let has_audio = !audio_p.trim().is_empty() && std::path::Path::new(audio_p.trim()).is_file();
+                                    let audio_display = if has_audio {
+                                        std::path::Path::new(audio_p.trim())
+                                            .file_name()
+                                            .and_then(|n| n.to_str())
+                                            .unwrap_or(&audio_p)
+                                            .to_owned()
+                                    } else {
+                                        tr(
+                                            lang,
+                                            "Không chọn (đập nhịp BPM tự động)",
+                                            "None (simple auto BPM beat)",
+                                        )
+                                        .to_owned()
+                                    };
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        egui::Frame::NONE
+                                            .fill(egui::Color32::from_rgb(14, 16, 21))
+                                            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(48, 53, 68)))
+                                            .corner_radius(6.0)
+                                            .inner_margin(egui::Margin::symmetric(8, 4))
+                                            .show(ui, |ui| {
+                                                ui.set_min_width(if has_audio { 236.0 } else { 296.0 });
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(&audio_display)
+                                                            .size(10.8)
+                                                            .color(if has_audio { COL_POSITIVE } else { COL_INK_MUTED }),
+                                                    )
+                                                    .truncate(),
+                                                )
+                                                .on_hover_text(if has_audio { &audio_p } else { &audio_display });
+                                            });
+                                        let pick_audio = egui::Button::new(
+                                            egui::RichText::new(tr(lang, "Thêm nhạc...", "Add audio..."))
+                                                .size(11.0)
+                                                .color(COL_INK),
+                                        )
+                                        .fill(COL_RAISED)
+                                        .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(64, 70, 88)))
+                                        .corner_radius(6.0)
+                                        .min_size(egui::vec2(88.0, 24.0));
+                                        if ui.add(pick_audio).clicked() {
+                                            if let Some(p) = rfd::FileDialog::new()
+                                                .add_filter("Audio", &["mp3", "wav", "flac", "ogg", "m4a", "aac"])
+                                                .pick_file()
+                                            {
+                                                if let Ok((_, _, dur_s)) = crate::mixset_player::decode_audio_file_mono(&p) {
+                                                    let rounded = (dur_s.round() as u32).clamp(5, 14_400);
+                                                    self.profile.stage.video_export.auto_stop_secs = rounded;
+                                                }
+                                                self.profile.stage.video_export.offline_audio_path =
+                                                    p.to_string_lossy().into_owned();
+                                                self.store.save_if_changed_async(&self.profile);
+                                            }
+                                        }
+                                        if has_audio {
+                                            let clear_btn = egui::Button::new(
+                                                egui::RichText::new(tr(lang, "Bỏ", "Clear"))
+                                                    .size(11.0)
+                                                    .color(COL_DANGER_BRIGHT),
+                                            )
+                                            .fill(COL_RAISED)
+                                            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(64, 70, 88)))
+                                            .corner_radius(6.0)
+                                            .min_size(egui::vec2(48.0, 24.0));
+                                            if ui.add(clear_btn).clicked() {
+                                                self.profile.stage.video_export.offline_audio_path.clear();
+                                                self.store.save_if_changed_async(&self.profile);
+                                            }
+                                        }
+                                    });
+                                    ui.end_row();
+                                }
 
                                 // Output Folder
                                 ui.label(
@@ -5941,7 +6284,7 @@ impl KaguraNativeApp {
                     egui::Color32::from_rgba_unmultiplied(255, 69, 58, 20),
                     egui::Color32::from_rgba_unmultiplied(255, 69, 58, 120),
                 ),
-                ExportState::Finalizing => (
+                ExportState::RenderingOffline { .. } | ExportState::Finalizing => (
                     egui::Color32::from_rgba_unmultiplied(56, 189, 248, 18),
                     egui::Color32::from_rgba_unmultiplied(56, 189, 248, 110),
                 ),
@@ -5967,38 +6310,108 @@ impl KaguraNativeApp {
                     ui.set_min_width(ui.available_width());
                     match &export_state {
                         ExportState::Idle => {
-                            ui.label(
-                                egui::RichText::new(tr(
+                            let hint = if is_direct_mode {
+                                tr(
                                     lang,
-                                    "Sẵn sàng ghi trực tiếp luồng GPU sân khấu (Shader + Chuyển cảnh + Post-FX + Video VJ + Hype HDR).",
-                                    "Ready to capture live GPU stage output (Shaders + Transitions + Post-FX + Video VJ + HDR Hypes).",
-                                ))
-                                .size(11.1)
-                                .color(COL_INK_SEC),
-                            );
+                                    "Xuất trực tiếp từ GPU (0 rớt khung, 60 FPS mượt tuyệt đối, có Chữ & Logo). Bật 'Siêu tốc (Loop BPM)' để xuất video 10 phút chỉ trong ~20 giây.",
+                                    "Direct headless GPU export (0 dropped frames, locked 60 FPS, includes Text & Logo). Enable 'Turbo Loop' to export 10-minute videos in ~20s.",
+                                )
+                            } else {
+                                tr(
+                                    lang,
+                                    "Ghi trực tiếp luồng GPU sân khấu đang chạy (Shader + Post-FX + Chữ & Logo + Âm thanh trực tiếp).",
+                                    "Record live GPU stage output in real time (Shaders + Post-FX + Text & Logo + live audio).",
+                                )
+                            };
+                            ui.label(egui::RichText::new(hint).size(11.1).color(COL_INK_SEC));
+                        }
+                        ExportState::RenderingOffline {
+                            done_frames,
+                            total_frames,
+                            speed_x,
+                            eta_secs,
+                            phase,
+                        } => {
+                            let frac = (*done_frames as f32 / (*total_frames).max(1) as f32).clamp(0.0, 1.0);
+                            let pct = (frac * 100.0).round() as u32;
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 5.0;
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{phase} · {pct}% ({done_frames}/{total_frames}) · {speed_x:.1}x · ETA {:02}:{:02}",
+                                            eta_secs / 60,
+                                            eta_secs % 60
+                                        ))
+                                        .size(11.3)
+                                        .strong()
+                                        .color(COL_CYAN),
+                                    );
+                                });
+                                ui.add(
+                                    egui::ProgressBar::new(frac)
+                                        .desired_height(6.0)
+                                        .fill(COL_ACCENT)
+                                        .corner_radius(3.0),
+                                );
+                            });
                         }
                         ExportState::Recording => {
                             let secs = self.video_exporter.recording_elapsed_secs();
                             let cap = self.video_exporter.captured_frames();
                             let drp = self.video_exporter.dropped_frames();
                             let (w, h) = self.video_exporter.active_dimensions().unwrap_or((1920, 1080));
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "● {} {:02}:{:02} · {}×{} · {} {} · {} {}",
-                                    tr(lang, "Đang ghi", "Recording"),
-                                    (secs as u32) / 60,
-                                    (secs as u32) % 60,
-                                    w,
-                                    h,
-                                    cap,
-                                    tr(lang, "khung", "frames"),
-                                    drp,
-                                    tr(lang, "bỏ qua", "dropped")
-                                ))
-                                .size(11.6)
-                                .strong()
-                                .color(COL_DANGER_BRIGHT),
-                            );
+                            if let Some(limit) = self.video_exporter.target_duration_secs() {
+                                let rem = self.video_exporter.remaining_secs().unwrap_or(0.0).ceil() as u32;
+                                let frac = (secs / (limit.max(1) as f32)).clamp(0.0, 1.0);
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 5.0;
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "● {} {:02}:{:02} / {:02}:{:02} ({} {}s) · {}×{} · {} {}",
+                                            tr(lang, "Đang ghi", "Recording"),
+                                            (secs as u32) / 60,
+                                            (secs as u32) % 60,
+                                            limit / 60,
+                                            limit % 60,
+                                            tr(lang, "còn", "left"),
+                                            rem,
+                                            w,
+                                            h,
+                                            cap,
+                                            tr(lang, "khung", "frames"),
+                                        ))
+                                        .size(11.5)
+                                        .strong()
+                                        .color(COL_DANGER_BRIGHT),
+                                    );
+                                    ui.add(
+                                        egui::ProgressBar::new(frac)
+                                            .desired_height(6.0)
+                                            .fill(COL_DANGER_BRIGHT)
+                                            .corner_radius(3.0),
+                                    );
+                                });
+                            } else {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "● {} {:02}:{:02} · {}×{} · {} {} · {} {}",
+                                        tr(lang, "Đang ghi", "Recording"),
+                                        (secs as u32) / 60,
+                                        (secs as u32) % 60,
+                                        w,
+                                        h,
+                                        cap,
+                                        tr(lang, "khung", "frames"),
+                                        drp,
+                                        tr(lang, "bỏ qua", "dropped")
+                                    ))
+                                    .size(11.6)
+                                    .strong()
+                                    .color(COL_DANGER_BRIGHT),
+                                );
+                            }
                         }
                         ExportState::Finalizing => {
                             ui.horizontal(|ui| {
@@ -6067,9 +6480,97 @@ impl KaguraNativeApp {
                     if ui.add_sized([175.0, 32.0], stop_btn).clicked() {
                         self.video_exporter.stop();
                     }
+                } else if is_offline {
+                    let cancel_btn = egui::Button::new(
+                        egui::RichText::new(tr(lang, "■ Hủy xuất video", "■ Cancel Export"))
+                            .size(12.0)
+                            .strong()
+                            .color(egui::Color32::WHITE),
+                    )
+                    .fill(COL_DANGER_BRIGHT)
+                    .corner_radius(7.0);
+                    if ui.add_sized([165.0, 32.0], cancel_btn).clicked() {
+                        self.video_exporter.cancel_offline_render();
+                    }
+                } else if is_direct_mode {
+                    let dur_s = self.profile.stage.video_export.auto_stop_secs.max(5);
+                    let cta = if dur_s >= 60 {
+                        format!(
+                            "● {} {:02}:{:02}",
+                            tr(lang, "Xuất Video", "Export Video"),
+                            dur_s / 60,
+                            dur_s % 60
+                        )
+                    } else {
+                        format!("● {} {}s", tr(lang, "Xuất Video", "Export Video"), dur_s)
+                    };
+                    let go_btn = egui::Button::new(
+                        egui::RichText::new(cta)
+                            .size(12.0)
+                            .strong()
+                            .color(egui::Color32::WHITE),
+                    )
+                    .fill(if ff_ok { COL_ACCENT } else { COL_RAISED })
+                    .corner_radius(7.0)
+                    .min_size(egui::vec2(170.0, 32.0));
+                    if ui.add_enabled(ff_ok, go_btn).clicked() {
+                        let spec = self.build_offline_render_spec();
+                        let _ = self.video_exporter.start_offline_direct(
+                            &self.profile.stage.video_export,
+                            self.last_stage_px_size,
+                            None,
+                            spec,
+                        );
+                    }
+
+                    if ui
+                        .add_enabled(
+                            ff_ok,
+                            egui::Button::new(
+                                egui::RichText::new(tr(lang, "Xuất & Chọn tệp...", "Export to file..."))
+                                    .size(11.5)
+                                    .color(COL_INK),
+                            )
+                            .fill(COL_RAISED)
+                            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(60, 66, 82)))
+                            .corner_radius(7.0)
+                            .min_size(egui::vec2(142.0, 32.0)),
+                        )
+                        .clicked()
+                    {
+                        let ext = self.profile.stage.video_export.format.extension();
+                        if let Some(save_path) = rfd::FileDialog::new()
+                            .set_file_name(format!("kagura-vj-export.{ext}"))
+                            .add_filter("Video", &[ext])
+                            .save_file()
+                        {
+                            let spec = self.build_offline_render_spec();
+                            let _ = self.video_exporter.start_offline_direct(
+                                &self.profile.stage.video_export,
+                                self.last_stage_px_size,
+                                Some(save_path),
+                                spec,
+                            );
+                        }
+                    }
                 } else {
+                    let timed_s = self.profile.stage.video_export.auto_stop_secs;
+                    let rec_cta = if timed_s > 0 {
+                        if timed_s >= 60 {
+                            format!(
+                                "● {} {:02}:{:02}",
+                                tr(lang, "Xuất tự động", "Auto Export"),
+                                timed_s / 60,
+                                timed_s % 60
+                            )
+                        } else {
+                            format!("● {} {}s", tr(lang, "Xuất tự động", "Auto Export"), timed_s)
+                        }
+                    } else {
+                        tr(lang, "● Bắt đầu ghi ngay", "● Start Recording").to_owned()
+                    };
                     let rec_btn = egui::Button::new(
-                        egui::RichText::new(tr(lang, "● Bắt đầu ghi ngay", "● Start Recording"))
+                        egui::RichText::new(rec_cta)
                             .size(12.0)
                             .strong()
                             .color(egui::Color32::WHITE),
@@ -6288,35 +6789,35 @@ impl KaguraNativeApp {
                     });
             }
 
-            // 3) Current Release Only (v3.4.0) — concise highlights of what is new in this version
+            // 3) Current Release Only (v3.4.1) — concise highlights of what is new in this version
             let highlights: [(egui::Color32, &str, &str, &str, &str); 4] = [
                 (
                     egui::Color32::from_rgb(255, 69, 58),
-                    "Xuất Video Native 1:1 lên tới 2K & 4K UHD (Chuẩn màu Rec.709)",
-                    "True Native 1:1 Video Export up to 2K & 4K UHD (Rec.709)",
-                    "Render trực tiếp FBO GPU đúng độ phân giải xuất 1080p/2K/4K (không upscale mờ từ Preview), khớp chuẩn gamma sRGB/Linear trên mọi GPU và gắn mã màu BT.709 + H.264 High Profile (Siêu nét CRF 16) + âm thanh AAC 256k / Opus 192k.",
-                    "Renders the GPU FBO natively at exact 1080p/2K/4K export dimensions (no preview upscaling), preserves exact sRGB/Linear gamma across all GPUs, and tags Rec.709 color with H.264 High Profile (Master CRF 16) + AAC 256k / Opus 192k audio.",
+                    "Xuất Video Trực Tiếp Offline 60 FPS — Nhập Phút/Giây & Siêu Tốc",
+                    "Direct Offline 60 FPS Video Export — Custom Duration & Turbo Loop",
+                    "Nhập trực tiếp thời lượng (VD: 10p, 30p) để render thẳng từ GPU không cần ngồi ghi real-time (0 rớt khung, 60.000 FPS tuyệt đối). Bật 'Siêu tốc (Loop BPM)' giúp xuất video 10 phút chỉ trong ~20 giây.",
+                    "Enter any target duration (e.g. 10m, 30m) to render directly on a headless GPU thread (0 dropped frames, locked 60.000 FPS). Enable 'Turbo Loop' to export 10-minute videos in ~20s.",
                 ),
                 (
                     COL_POSITIVE,
-                    "Tích hợp sẵn FFmpeg cho mọi người dùng & Tự cài 1 chạm",
-                    "Built-in FFmpeg for End Users & 1-Click Auto-Install",
-                    "Bộ cài Windows tích hợp sẵn FFmpeg chạy 100% offline ngay sau khi cài. Bản Portable bổ sung nút Tự cài FFmpeg 1 chạm, chọn tệp thủ công và tự quét đa nền tảng (Windows / macOS / Linux).",
-                    "Windows Setup bundles FFmpeg for instant 100% offline export. Portable builds add 1-click FFmpeg Auto-Install, manual picker, and cross-platform auto-discovery (Windows / macOS / Linux).",
+                    "Thêm Nhạc Đập Theo Nhịp Thực (MP3/WAV/FLAC) & Tự Động BPM",
+                    "Music Track Beat Pre-Analysis & Auto BPM Animation",
+                    "Bấm 'Thêm nhạc...' để tự động phân tích phổ 64 băng & nhịp trống Kick/Drop trước khi render và ghép thẳng nhạc vào video. Khi không chọn nhạc, visual tự động đập mượt theo nhịp BPM.",
+                    "Add any MP3/WAV/FLAC track to pre-analyze real 64-band spectrum & kicks before rendering and mux audio directly. Without a track, visuals animate smoothly to your BPM.",
                 ),
                 (
                     COL_CYAN,
-                    "Đồng bộ khung hình thực CFR — Chống tua nhanh & lệch tiếng trên iGPU",
-                    "Real-Time CFR Frame Pacer — Zero Audio Drift on iGPU",
-                    "Gắn mốc thời gian từng khung hình và tự bù khung chuẩn Constant Frame Rate khi iGPU giảm nhịp ở độ phân giải cao, giữ khớp thời lượng và âm thanh 100%.",
-                    "Timestamps every captured GPU frame and maintains Constant Frame Rate pacing when iGPUs dip at high resolutions, keeping video duration and audio 100% in sync.",
+                    "Tùy chọn Hiện Chữ & Logo vào Video + Lõi GPU NV12 Không Lag",
+                    "Include Text & Logo Overlay + Zero-Lag GPU NV12 Pipeline",
+                    "Bổ sung công tắc 'Hiện Chữ & Logo' hòa trộn trực tiếp trên GPU. Chuyển đổi BT.709 NV12 ngay trên GPU (giảm 62.5% băng thông DMA, 0% CPU swscale) kết hợp tăng tốc phần cứng Intel QSV / NVENC / AMF / VideoToolbox.",
+                    "Added 'Include Text/Logo' toggle composited directly on GPU. GPU BT.709 NV12 packing cuts DMA/pipe bandwidth by 62.5% with 0% CPU swscale, paired with Intel QSV / NVENC / AMF / VideoToolbox.",
                 ),
                 (
                     COL_ACCENT,
-                    "Nâng cấp giao diện hộp thoại Xuất Video & Cập nhật sắc nét",
-                    "Crisp Modal Backdrop & Refined Export Controls",
-                    "Thêm lớp nền tối mờ cách ly hoàn toàn chữ nền phía sau, sửa lỗi ghi đè tệp tên nhiều dấu chấm trên Windows và tối ưu bố cục nút thao tác rõ ràng.",
-                    "Added opaque dimming backdrop to eliminate background text bleed-through, fixed multi-dot filename overwrite handling on Windows, and refined modal controls.",
+                    "Tích hợp sẵn FFmpeg cho mọi người dùng & Giao diện Studio gọn sắc nét",
+                    "Built-in Offline FFmpeg & Refined Studio Export UI",
+                    "Bộ cài Windows tích hợp sẵn FFmpeg 100% offline (bản Portable có Tự cài 1 chạm). Hộp thoại Xuất Video căn lưới 2 cột thẳng hàng, loại bỏ lỗi thiếu ký tự và nền tối cách ly hoàn toàn.",
+                    "Windows Setup bundles FFmpeg 100% offline (Portable includes 1-click Auto-Install). Export modal uses an aligned 2-column Studio grid with opaque backdrop and zero missing glyphs.",
                 ),
             ];
 

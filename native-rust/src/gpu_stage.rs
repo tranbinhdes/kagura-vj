@@ -27,7 +27,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::video_deck::{VideoFramePacket, VIDEO_FRAME_H, VIDEO_FRAME_W};
-use crate::video_exporter::ExportCaptureTap;
+use crate::video_exporter::{ExportCaptureTap, ExportOverlayImage};
 
 const SHADERS_JSON: &str = include_str!("shaders_data.json");
 
@@ -1286,6 +1286,78 @@ fn fs_main(@location(0) tex_uv: vec2<f32>) -> @location(0) vec4<f32> {
 }
 "#;
 
+/// Zero-CPU-swscale GPU NV12 BT.709 Packer + DJ Text/Logo Overlay Compositor!
+/// Renders into an `Rgba8Unorm` target of size `(out_w / 4, out_h + out_h / 2)`:
+/// - Rows `0 .. out_h`: packs 4 consecutive Y (BT.709 TV range) samples per RGBA texel.
+/// - Rows `out_h .. out_h + out_h/2`: packs 2 consecutive (U, V) 4:2:0 chroma pairs per RGBA texel.
+///
+/// Cuts GPU->CPU DMA & FFmpeg pipe bandwidth by 62.5% AND eliminates 100% of CPU swscale!
+const EXPORT_NV12_WGSL: &str = r#"
+struct ExportPackUniforms {
+    // [out_w, out_h, overlay_alpha, is_srgb_src]
+    dims: vec4<f32>,
+};
+
+@group(0) @binding(0) var final_tex: texture_2d<f32>;
+@group(0) @binding(1) var lin_samp: sampler;
+@group(0) @binding(2) var overlay_tex: texture_2d<f32>;
+@group(0) @binding(3) var<uniform> exp_u: ExportPackUniforms;
+
+fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
+    let cl = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    let lo = cl * 12.92;
+    let hi = pow(cl, vec3<f32>(1.0 / 2.4)) * 1.055 - 0.055;
+    return select(hi, lo, cl <= vec3<f32>(0.0031308));
+}
+
+fn sample_stage_rgb(px: f32, py: f32) -> vec3<f32> {
+    let uv = vec2<f32>((px + 0.5) / exp_u.dims.x, (py + 0.5) / exp_u.dims.y);
+    var c = textureSampleLevel(final_tex, lin_samp, uv, 0.0).rgb;
+    if (exp_u.dims.w > 0.5) {
+        c = linear_to_srgb(c);
+    }
+    if (exp_u.dims.z > 0.01) {
+        let ov = textureSampleLevel(overlay_tex, lin_samp, uv, 0.0);
+        c = mix(c, ov.rgb, clamp(ov.a * exp_u.dims.z, 0.0, 1.0));
+    }
+    return clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn rgb_to_y709(c: vec3<f32>) -> f32 {
+    return clamp(0.182586 * c.r + 0.614231 * c.g + 0.062007 * c.b + 0.062745, 0.062745, 0.921569);
+}
+
+fn rgb_to_uv709(c: vec3<f32>) -> vec2<f32> {
+    let u = clamp(-0.100644 * c.r - 0.338572 * c.g + 0.439216 * c.b + 0.501961, 0.062745, 0.941176);
+    let v = clamp(0.439216 * c.r - 0.398942 * c.g - 0.040274 * c.b + 0.501961, 0.062745, 0.941176);
+    return vec2<f32>(u, v);
+}
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let bx = floor(pos.x) * 4.0;
+    let py = floor(pos.y);
+    if (py < exp_u.dims.y) {
+        let y0 = rgb_to_y709(sample_stage_rgb(bx + 0.0, py));
+        let y1 = rgb_to_y709(sample_stage_rgb(bx + 1.0, py));
+        let y2 = rgb_to_y709(sample_stage_rgb(bx + 2.0, py));
+        let y3 = rgb_to_y709(sample_stage_rgb(bx + 3.0, py));
+        return vec4<f32>(y0, y1, y2, y3);
+    } else {
+        let sy = (py - exp_u.dims.y) * 2.0 + 0.5;
+        let uv0 = rgb_to_uv709(sample_stage_rgb(bx + 0.5, sy));
+        let uv1 = rgb_to_uv709(sample_stage_rgb(bx + 2.5, sy));
+        return vec4<f32>(uv0.x, uv0.y, uv1.x, uv1.y);
+    }
+}
+"#;
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct ExportPackUniforms {
+    dims: [f32; 4],
+}
+
 /// Converts a KAGURA VJ GLSL ES 3.00 fragment shader into Vulkan-style GLSL 450
 /// compatible with `wgpu` + `naga`:
 /// - Outputs pure linear HDR (`Rgba16Float`) so Post-FX & ACES tone-mapping run once in `POST_COMPOSITE_WGSL`.
@@ -1369,6 +1441,7 @@ struct OffscreenTargets {
     final_view: wgpu::TextureView,
     post_bind_group: wgpu::BindGroup,
     blit_bind_group: wgpu::BindGroup,
+    export_bind_group: wgpu::BindGroup,
 }
 
 impl OffscreenTargets {
@@ -1381,9 +1454,12 @@ impl OffscreenTargets {
         target_format: wgpu::TextureFormat,
         post_bgl: &wgpu::BindGroupLayout,
         blit_bgl: &wgpu::BindGroupLayout,
+        export_bgl: &wgpu::BindGroupLayout,
         post_ub: &wgpu::Buffer,
+        export_ub: &wgpu::Buffer,
         lin_sampler: &wgpu::Sampler,
         video_view: &wgpu::TextureView,
+        export_overlay_view: &wgpu::TextureView,
     ) -> Self {
         let w = width.clamp(64, 3840);
         let h = height.clamp(36, 2160);
@@ -1454,6 +1530,29 @@ impl OffscreenTargets {
             ],
         });
 
+        let export_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("kagura_export_nv12_bg"),
+            layout: export_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&final_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(lin_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(export_overlay_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: export_ub.as_entire_binding(),
+                },
+            ],
+        });
+
         Self {
             width: w,
             height: h,
@@ -1464,6 +1563,7 @@ impl OffscreenTargets {
             final_view,
             post_bind_group,
             blit_bind_group,
+            export_bind_group,
         }
     }
 }
@@ -1519,11 +1619,14 @@ struct ExportReadbackSlot {
     state: ExportSlotState,
 }
 
-/// Lazy 3-slot asynchronous GPU readback ring for zero-stutter external MP4/WebM/MOV export.
-/// Uses `0` VRAM when not recording and NEVER calls `device.poll(Maintain::Wait)` on the render thread!
+/// Lazy 3-slot asynchronous GPU NV12 readback ring for zero-stutter external MP4/WebM/MOV export.
+/// Uses `0` VRAM when not recording, packs BT.709 NV12 on the GPU (62.5% less DMA/pipe bandwidth!),
+/// and NEVER calls `device.poll(Maintain::Wait)` on the render thread!
 struct ExportReadbackRing {
     width: u32,
     height: u32,
+    pack_w: u32,
+    pack_h: u32,
     padded_bpr: u32,
     tex: wgpu::Texture,
     view: wgpu::TextureView,
@@ -1531,30 +1634,32 @@ struct ExportReadbackRing {
 }
 
 impl ExportReadbackRing {
-    fn create(device: &wgpu::Device, width: u32, height: u32, export_format: wgpu::TextureFormat) -> Self {
-        let w = width.clamp(320, 3840);
-        let h = height.clamp(180, 2160);
-        let unpadded = w * 4;
+    fn create(device: &wgpu::Device, width: u32, height: u32) -> Self {
+        let w = (width.clamp(320, 3840) & !3).max(320);
+        let h = (height.clamp(180, 2160) & !1).max(180);
+        let pack_w = w / 4;
+        let pack_h = h + h / 2;
+        let unpadded = pack_w * 4; // == w bytes per NV12 row
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let padded_bpr = unpadded.div_ceil(align) * align;
 
         let tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("kagura_export_rgba_tex"),
+            label: Some("kagura_export_nv12_tex"),
             size: wgpu::Extent3d {
-                width: w,
-                height: h,
+                width: pack_w,
+                height: pack_h,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: export_format,
+            format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let buf_size = u64::from(padded_bpr) * u64::from(h);
+        let buf_size = u64::from(padded_bpr) * u64::from(pack_h);
         let make_slot = |idx: usize| ExportReadbackSlot {
             buf: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(match idx {
@@ -1572,6 +1677,8 @@ impl ExportReadbackRing {
         Self {
             width: w,
             height: h,
+            pack_w,
+            pack_h,
             padded_bpr,
             tex,
             view,
@@ -1597,10 +1704,10 @@ impl ExportReadbackRing {
         // 2) Single non-blocking poll (~0.005 ms) to complete ready GPU DMA transfers
         device.poll(wgpu::Maintain::Poll);
 
-        // 3) Harvest any mapped slots and push tightly packed RGBA frames to the encoder thread
-        let row_bytes = (self.width * 4) as usize;
+        // 3) Harvest any mapped slots and push tightly packed NV12 frames (`w * h * 3 / 2` bytes) to encoder
+        let row_bytes = (self.pack_w * 4) as usize;
         let padded = self.padded_bpr as usize;
-        let h = self.height as usize;
+        let h = self.pack_h as usize;
         for slot in &mut self.slots {
             let is_ready = match &slot.state {
                 ExportSlotState::Mapping(flag) => flag.load(Ordering::Acquire),
@@ -1654,15 +1761,19 @@ pub struct KaguraGpuState {
     video_view: wgpu::TextureView,
     last_video_seq: u64,
 
-    // Post-FX + Transition + Blit pipelines
+    // Post-FX + Transition + Blit + GPU NV12 Export pipelines
     post_bgl: wgpu::BindGroupLayout,
     blit_bgl: wgpu::BindGroupLayout,
+    export_bgl: wgpu::BindGroupLayout,
     post_uniform_buf: wgpu::Buffer,
+    export_uniform_buf: wgpu::Buffer,
+    export_overlay_tex: wgpu::Texture,
+    export_overlay_view: wgpu::TextureView,
+    last_export_overlay_seq: u64,
     lin_sampler: wgpu::Sampler,
     post_pipeline: wgpu::RenderPipeline,
     blit_pipeline: wgpu::RenderPipeline,
-    export_tex_format: wgpu::TextureFormat,
-    export_blit_pipeline: wgpu::RenderPipeline,
+    export_nv12_pipeline: wgpu::RenderPipeline,
     export_ring: Option<ExportReadbackRing>,
     targets: OffscreenTargets,
 
@@ -2000,15 +2111,80 @@ impl KaguraGpuState {
             cache: None,
         });
 
-        // Match sRGB-ness of `target_format` so hardware sampling + writeback preserves 100% exact gamma/color!
-        let export_tex_format = if target_format.is_srgb() {
-            wgpu::TextureFormat::Rgba8UnormSrgb
-        } else {
-            wgpu::TextureFormat::Rgba8Unorm
-        };
-        let export_blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("kagura_export_blit_pipeline"),
-            layout: Some(&blit_pl),
+        let export_overlay_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("kagura_export_brand_overlay_tex"),
+            size: wgpu::Extent3d {
+                width: 1280,
+                height: 720,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let export_overlay_view = export_overlay_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let export_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("kagura_export_nv12_ub"),
+            size: std::mem::size_of::<ExportPackUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let export_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("kagura_export_nv12_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let export_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("kagura_export_nv12_pl"),
+            bind_group_layouts: &[&export_bgl],
+            push_constant_ranges: &[],
+        });
+        let export_nv12_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("kagura_export_nv12_mod"),
+            source: wgpu::ShaderSource::Wgsl(EXPORT_NV12_WGSL.into()),
+        });
+        let export_nv12_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("kagura_export_nv12_pipeline"),
+            layout: Some(&export_pl),
             vertex: wgpu::VertexState {
                 module: &blit_vert_module,
                 entry_point: Some("vs_main"),
@@ -2016,10 +2192,10 @@ impl KaguraGpuState {
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
-                module: &blit_mod,
+                module: &export_nv12_mod,
                 entry_point: Some("fs_main"),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: export_tex_format,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
                     blend: Some(wgpu::BlendState::REPLACE),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -2040,9 +2216,12 @@ impl KaguraGpuState {
             target_format,
             &post_bgl,
             &blit_bgl,
+            &export_bgl,
             &post_uniform_buf,
+            &export_uniform_buf,
             &lin_sampler,
             &video_view,
+            &export_overlay_view,
         );
 
         Self {
@@ -2065,12 +2244,16 @@ impl KaguraGpuState {
             last_video_seq: 0,
             post_bgl,
             blit_bgl,
+            export_bgl,
             post_uniform_buf,
+            export_uniform_buf,
+            export_overlay_tex,
+            export_overlay_view,
+            last_export_overlay_seq: 0,
             lin_sampler,
             post_pipeline,
             blit_pipeline,
-            export_tex_format,
-            export_blit_pipeline,
+            export_nv12_pipeline,
             export_ring: None,
             targets,
             last_rendered_frame_id: 0,
@@ -2189,9 +2372,12 @@ impl KaguraGpuState {
                 self.target_format,
                 &self.post_bgl,
                 &self.blit_bgl,
+                &self.export_bgl,
                 &self.post_uniform_buf,
+                &self.export_uniform_buf,
                 &self.lin_sampler,
                 &self.video_view,
+                &self.export_overlay_view,
             );
         }
     }
@@ -2318,6 +2504,8 @@ pub struct StagePaintCallback {
     pub video_frame: Option<Arc<VideoFramePacket>>,
     pub export_tap: Option<ExportCaptureTap>,
     pub export_capture_due: bool,
+    pub export_overlay: Option<Arc<ExportOverlayImage>>,
+    pub export_overlay_alpha: f32,
 }
 
 impl egui_wgpu::CallbackTrait for StagePaintCallback {
@@ -2515,27 +2703,59 @@ impl egui_wgpu::CallbackTrait for StagePaintCallback {
             rpass.draw(0..3, 0..1);
         }
 
-        // Pass 3 (Optional, 0 overhead when idle): Async GPU Export Blit + Non-Blocking Ring Readback
+        // Pass 3 (Optional, 0 overhead when idle): GPU NV12 BT.709 Pack + Text/Logo Composite + Non-Blocking Ring Readback
         if let Some(tap) = &self.export_tap {
+            if let Some(ov) = &self.export_overlay {
+                if ov.seq != state.last_export_overlay_seq && ov.width == 1280 && ov.height == 720 {
+                    state.last_export_overlay_seq = ov.seq;
+                    queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &state.export_overlay_tex,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        &ov.rgba,
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(1280 * 4),
+                            rows_per_image: Some(720),
+                        },
+                        wgpu::Extent3d {
+                            width: 1280,
+                            height: 720,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                }
+            }
             let need_new = state
                 .export_ring
                 .as_ref()
                 .is_none_or(|r| r.width != tap.width || r.height != tap.height);
             if need_new {
-                state.export_ring = Some(ExportReadbackRing::create(
-                    device,
-                    tap.width,
-                    tap.height,
-                    state.export_tex_format,
-                ));
+                state.export_ring = Some(ExportReadbackRing::create(device, tap.width, tap.height));
             }
             if let Some(ring) = &mut state.export_ring {
                 ring.poll_and_harvest(device, tap);
                 if self.export_capture_due {
                     if let Some(slot_idx) = ring.find_idle_slot() {
+                        let exp_u = ExportPackUniforms {
+                            dims: [
+                                ring.width as f32,
+                                ring.height as f32,
+                                if self.export_overlay.is_some() {
+                                    self.export_overlay_alpha.clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                },
+                                if state.target_format.is_srgb() { 1.0 } else { 0.0 },
+                            ],
+                        };
+                        queue.write_buffer(&state.export_uniform_buf, 0, bytemuck::bytes_of(&exp_u));
                         {
                             let mut rpass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                                label: Some("kagura_pass_export_blit"),
+                                label: Some("kagura_pass_export_nv12"),
                                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                                     view: &ring.view,
                                     resolve_target: None,
@@ -2548,8 +2768,8 @@ impl egui_wgpu::CallbackTrait for StagePaintCallback {
                                 timestamp_writes: None,
                                 occlusion_query_set: None,
                             });
-                            rpass.set_pipeline(&state.export_blit_pipeline);
-                            rpass.set_bind_group(0, &state.targets.blit_bind_group, &[]);
+                            rpass.set_pipeline(&state.export_nv12_pipeline);
+                            rpass.set_bind_group(0, &state.targets.export_bind_group, &[]);
                             rpass.draw(0..3, 0..1);
                         }
                         enc.copy_texture_to_buffer(
@@ -2564,12 +2784,12 @@ impl egui_wgpu::CallbackTrait for StagePaintCallback {
                                 layout: wgpu::TexelCopyBufferLayout {
                                     offset: 0,
                                     bytes_per_row: Some(ring.padded_bpr),
-                                    rows_per_image: Some(ring.height),
+                                    rows_per_image: Some(ring.pack_h),
                                 },
                             },
                             wgpu::Extent3d {
-                                width: ring.width,
-                                height: ring.height,
+                                width: ring.pack_w,
+                                height: ring.pack_h,
                                 depth_or_array_layers: 1,
                             },
                         );
@@ -2600,6 +2820,376 @@ impl egui_wgpu::CallbackTrait for StagePaintCallback {
         render_pass.set_bind_group(0, &state.targets.blit_bind_group, &[]);
         render_pass.draw(0..3, 0..1);
     }
+}
+
+/// Pre-analyzed per-frame audio telemetry from a user-selected music track (MP3/WAV/FLAC/OGG/M4A)
+/// so offline GPU export reacts to every real kick, bass, drop, and 64-band spectrum peak!
+#[derive(Clone)]
+pub struct OfflineAudioFrameData {
+    pub beat_phase: f32,
+    pub bass: f32,
+    pub mid: f32,
+    pub high: f32,
+    pub energy: f32,
+    pub punch: f32,
+    pub drop_impulse: f32,
+    pub bpm: f32,
+    pub audio_bytes: [u8; 128],
+}
+
+/// Snapshot of the current DJ stage scene for direct headless offline GPU video rendering
+/// (zero dropped frames, exact 60.000 FPS, BPM-locked or real-music-reactive animation + optional Text/Logo overlay).
+pub struct OfflineRenderSceneSpec {
+    pub shader: Arc<ShaderEntry>,
+    pub palette: [[f32; 4]; 5],
+    pub bpm: f32,
+    pub intensity: f32,
+    pub bg_bounce: f32,
+    pub audio_sensitivity: f32,
+    pub safe_strobe: bool,
+    pub hue_rad: f32,
+    pub stage_atmo_strength: f32,
+    pub post_fx_idx: f32,
+    pub post_fx_params: [f32; 4],
+    pub overlay: Option<Arc<ExportOverlayImage>>,
+    pub preanalyzed_audio: Option<Vec<OfflineAudioFrameData>>,
+    pub is_integrated_gpu: bool,
+}
+
+/// Renders `total_frames` directly on a dedicated headless GPU device into tightly packed BT.709 NV12
+/// frames (`width * height * 3 / 2` bytes each) using pipelined 2-slot async DMA readback!
+pub fn render_offline_nv12_stream<F>(
+    width: u32,
+    height: u32,
+    fps: u32,
+    total_frames: u64,
+    spec: &OfflineRenderSceneSpec,
+    cancel: &AtomicBool,
+    mut on_frame: F,
+) -> Result<(), String>
+where
+    F: FnMut(&[u8], u64) -> Result<(), String>,
+{
+    let w = (width.clamp(320, 3840) & !3).max(320);
+    let h = (height.clamp(180, 2160) & !1).max(180);
+
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::PRIMARY,
+        ..Default::default()
+    });
+    let adapter = pollster_block_on_opt(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+    }))
+    .ok_or_else(|| "Không tìm thấy GPU hỗ trợ xuất video offline".to_owned())?;
+
+    let (device, queue) = pollster_block_on_opt(adapter.request_device(&wgpu::DeviceDescriptor::default(), None))
+        .map_err(|e| format!("Không khởi tạo được GPU device offline: {e}"))?;
+
+    let mut state = KaguraGpuState::new_with_hdr(&device, wgpu::TextureFormat::Rgba8Unorm, false);
+    // Smart FBO budget: keep heavy fragment shaders fast on iGPU while outputting crisp 1080p/2K/4K NV12!
+    let (fbo_w, fbo_h) = if spec.is_integrated_gpu {
+        (w.min(1280), h.min(720))
+    } else {
+        (w.min(2560), h.min(1440))
+    };
+    state.ensure_target_size(&device, fbo_w, fbo_h);
+    let pipe_a = state.get_or_compile(&device, &spec.shader);
+
+    let has_overlay = if let Some(ov) = &spec.overlay {
+        if ov.width == 1280 && ov.height == 720 {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &state.export_overlay_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &ov.rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(1280 * 4),
+                    rows_per_image: Some(720),
+                },
+                wgpu::Extent3d {
+                    width: 1280,
+                    height: 720,
+                    depth_or_array_layers: 1,
+                },
+            );
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    let mut ring = ExportReadbackRing::create(&device, w, h);
+    let exp_u = ExportPackUniforms {
+        dims: [w as f32, h as f32, if has_overlay { 1.0 } else { 0.0 }, 0.0],
+    };
+    queue.write_buffer(&state.export_uniform_buf, 0, bytemuck::bytes_of(&exp_u));
+
+    let row_bytes = (ring.pack_w * 4) as usize;
+    let padded = ring.padded_bpr as usize;
+    let pack_h = ring.pack_h as usize;
+    let mut nv12_buf = vec![0u8; row_bytes * pack_h];
+
+    let dt = 1.0_f32 / (fps.max(1) as f32);
+    let bpm = spec.bpm.clamp(60.0, 200.0);
+    let fw = state.targets.width as f32;
+    let fh = state.targets.height as f32;
+
+    // 2-slot pipelined double-buffered readback: GPU renders frame N while CPU writes frame N-1 to ffmpeg!
+    let mut in_flight_slot: Option<(usize, u64)> = None;
+    let mut audio_bytes = [0u8; 128];
+
+    for frame_idx in 0..total_frames {
+        if cancel.load(Ordering::Acquire) {
+            break;
+        }
+        let t = (frame_idx as f32) * dt;
+        let (frame_bpm, beat_phase, bass_env, mid_env, high_env, energy, kick_env, drop_imp) =
+            if let Some(track_frames) = &spec.preanalyzed_audio {
+                if !track_frames.is_empty() {
+                    let f = &track_frames[(frame_idx as usize) % track_frames.len()];
+                    audio_bytes = f.audio_bytes;
+                    (
+                        f.bpm.clamp(60.0, 200.0),
+                        f.beat_phase,
+                        (f.bass * spec.bg_bounce).clamp(0.0, 1.6),
+                        f.mid,
+                        f.high,
+                        f.energy,
+                        (f.punch * spec.bg_bounce).clamp(0.0, 1.6),
+                        f.drop_impulse,
+                    )
+                } else {
+                    (bpm, 0.0, 0.35, 0.35, 0.3, 0.5, 0.35, 0.0)
+                }
+            } else {
+                // Simple automatic BPM-locked beat animation when no music file is selected
+                let beat_total = t * (bpm / 60.0);
+                let bp = beat_total.fract();
+                let ke = (-bp * 7.5).exp();
+                let be = (0.35 + 0.65 * ke) * spec.bg_bounce.clamp(0.0, 1.5);
+                let me = 0.42 + 0.30 * (beat_total * std::f32::consts::PI).sin().abs();
+                let he = 0.36 + 0.34 * (beat_total * std::f32::consts::TAU + 0.7).sin().abs();
+                let en = (0.55 + 0.35 * ke).clamp(0.0, 1.0);
+                for i in 0..64 {
+                    let fi = (i as f32) / 63.0;
+                    let wave = if fi < 0.22 {
+                        ke * (1.0 - fi * 2.2)
+                    } else if fi < 0.65 {
+                        me * (0.6 + 0.4 * ((fi * 14.0 - t * 3.5).sin().abs()))
+                    } else {
+                        he * (0.5 + 0.5 * ((fi * 22.0 + t * 5.0).cos().abs()))
+                    };
+                    let v = (wave.clamp(0.0, 1.0) * 255.0) as u8;
+                    audio_bytes[i] = v;
+                    audio_bytes[64 + i] = v.saturating_add(18);
+                }
+                (bpm, bp, be, me, he, en, (ke * spec.bg_bounce).clamp(0.0, 1.5), 0.0)
+            };
+
+        let ua = GpuUniforms {
+            time_res: [t, frame_bpm, fw, fh],
+            audio0: [beat_phase, bass_env.clamp(0.0, 1.6), mid_env, high_env],
+            audio1: [energy, kick_env.clamp(0.0, 1.6), drop_imp, spec.intensity],
+            flags: [
+                if spec.safe_strobe { 1.0 } else { 0.0 },
+                spec.bg_bounce,
+                0.0,
+                kick_env,
+            ],
+            palette: spec.palette,
+            params0: spec.shader.params0,
+            params1: spec.shader.params1,
+        };
+        let post_u = PostCompositeUniforms {
+            res_time: [fw, fh, t, beat_phase],
+            mode_trans: [spec.post_fx_idx, 0.0, 0.0, 1.0],
+            audio_dyn: [kick_env, drop_imp, kick_env, bass_env],
+            audio_cfg: [
+                energy,
+                spec.intensity,
+                spec.bg_bounce,
+                if spec.safe_strobe { 1.0 } else { 0.0 },
+            ],
+            color_flags: [spec.hue_rad, 0.0, spec.stage_atmo_strength, 0.0],
+            trans_params: [0.42, 0.025, 1.0, 1.0],
+            pfx_params: spec.post_fx_params,
+            accent_col: spec.palette[2],
+            accent2_col: spec.palette[1],
+            video_params: [0.0; 4],
+            hype_slot: [0.0; 4],
+            hype_extra: [0.0; 4],
+        };
+
+        queue.write_buffer(&state.uniform_buf_a, 0, bytemuck::bytes_of(&ua));
+        queue.write_buffer(&state.post_uniform_buf, 0, bytemuck::bytes_of(&post_u));
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &state.audio_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &audio_bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(64),
+                rows_per_image: Some(2),
+            },
+            wgpu::Extent3d {
+                width: 64,
+                height: 2,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        let cur_slot = (frame_idx as usize) % 2;
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("kagura_offline_frame_enc"),
+        });
+        {
+            let mut rpass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("kagura_offline_hdr_a"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &state.targets.hdr_a_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            rpass.set_pipeline(&pipe_a);
+            rpass.set_bind_group(0, &state.bind_group_a, &[]);
+            rpass.draw(0..3, 0..1);
+        }
+        {
+            let mut rpass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("kagura_offline_post"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &state.targets.final_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            rpass.set_pipeline(&state.post_pipeline);
+            rpass.set_bind_group(0, &state.targets.post_bind_group, &[]);
+            rpass.draw(0..3, 0..1);
+        }
+        {
+            let mut rpass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("kagura_offline_nv12"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &ring.view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            rpass.set_pipeline(&state.export_nv12_pipeline);
+            rpass.set_bind_group(0, &state.targets.export_bind_group, &[]);
+            rpass.draw(0..3, 0..1);
+        }
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &ring.tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &ring.slots[cur_slot].buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(ring.padded_bpr),
+                    rows_per_image: Some(ring.pack_h),
+                },
+            },
+            wgpu::Extent3d {
+                width: ring.pack_w,
+                height: ring.pack_h,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(Some(enc.finish()));
+
+        // Harvest previous pipelined slot while GPU renders current slot!
+        if let Some((prev_slot, prev_num)) = in_flight_slot.replace((cur_slot, frame_idx + 1)) {
+            harvest_slot_blocking(&device, &mut ring.slots[prev_slot], row_bytes, padded, pack_h, &mut nv12_buf)?;
+            on_frame(&nv12_buf, prev_num)?;
+        }
+    }
+
+    // Drain final in-flight slot
+    if !cancel.load(Ordering::Acquire) {
+        if let Some((last_slot, last_num)) = in_flight_slot {
+            harvest_slot_blocking(&device, &mut ring.slots[last_slot], row_bytes, padded, pack_h, &mut nv12_buf)?;
+            on_frame(&nv12_buf, last_num)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn harvest_slot_blocking(
+    device: &wgpu::Device,
+    slot: &mut ExportReadbackSlot,
+    row_bytes: usize,
+    padded: usize,
+    pack_h: usize,
+    out_buf: &mut [u8],
+) -> Result<(), String> {
+    let slice = slot.buf.slice(..);
+    let ready = Arc::new(AtomicBool::new(false));
+    let failed = Arc::new(AtomicBool::new(false));
+    let r_cb = Arc::clone(&ready);
+    let f_cb = Arc::clone(&failed);
+    slice.map_async(wgpu::MapMode::Read, move |res| {
+        if res.is_ok() {
+            r_cb.store(true, Ordering::Release);
+        } else {
+            f_cb.store(true, Ordering::Release);
+        }
+    });
+    device.poll(wgpu::Maintain::Wait);
+    if failed.load(Ordering::Acquire) || !ready.load(Ordering::Acquire) {
+        return Err("GPU readback map_async failed".to_owned());
+    }
+    {
+        let mapped = slice.get_mapped_range();
+        if padded == row_bytes {
+            out_buf.copy_from_slice(&mapped[..row_bytes * pack_h]);
+        } else {
+            for y in 0..pack_h {
+                let s = y * padded;
+                let d = y * row_bytes;
+                out_buf[d..d + row_bytes].copy_from_slice(&mapped[s..s + row_bytes]);
+            }
+        }
+    }
+    slot.buf.unmap();
+    Ok(())
 }
 
 #[cfg(test)]

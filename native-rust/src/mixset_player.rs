@@ -291,6 +291,18 @@ fn decode_audio_file(path: &Path) -> Result<DecodedTrack, String> {
     })
 }
 
+/// Decodes any supported audio file (MP3/WAV/FLAC/OGG/M4A/AAC) into mono `f32` PCM + sample rate + duration
+/// for fast offline DSP beat pre-analysis before GPU video export.
+pub fn decode_audio_file_mono(path: &Path) -> Result<(Vec<f32>, u32, f32), String> {
+    let decoded = decode_audio_file(path)?;
+    let frames = decoded.stereo_pcm.len() / 2;
+    let mut mono = Vec::with_capacity(frames);
+    for ch in decoded.stereo_pcm.as_chunks::<2>().0 {
+        mono.push((ch[0] + ch[1]) * 0.5);
+    }
+    Ok((mono, decoded.sample_rate, decoded.duration_secs))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_mixset_worker(
     sink: SharedDspSink,
