@@ -7,13 +7,13 @@ using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-[assembly: AssemblyTitle("KAGURA VJ Native v3.4.7 Uninstaller")]
-[assembly: AssemblyDescription("Trình gỡ cài đặt KAGURA VJ Native v3.4.7 (100% Pure Rust GPU) — Được tạo bởi Trần Bình")]
+[assembly: AssemblyTitle("KAGURA VJ Native v3.4.8 Uninstaller")]
+[assembly: AssemblyDescription("Trình gỡ cài đặt KAGURA VJ Native v3.4.8 (100% Pure Rust GPU) — Được tạo bởi Trần Bình")]
 [assembly: AssemblyCompany("Trần Bình")]
-[assembly: AssemblyProduct("KAGURA VJ Native v3.4.7")]
+[assembly: AssemblyProduct("KAGURA VJ Native v3.4.8")]
 [assembly: AssemblyCopyright("© 2026 Trần Bình. All rights reserved.")]
-[assembly: AssemblyVersion("3.4.7.0")]
-[assembly: AssemblyFileVersion("3.4.7.0")]
+[assembly: AssemblyVersion("3.4.8.0")]
+[assembly: AssemblyFileVersion("3.4.8.0")]
 
 namespace KaguraNativeUninstaller
 {
@@ -254,7 +254,7 @@ namespace KaguraNativeUninstaller
         public UninstallForm()
         {
             installDir = UninstallCore.ResolveInstallDir();
-            Text = "Gỡ cài đặt KAGURA VJ Native v3.4.7";
+            Text = "Gỡ cài đặt KAGURA VJ Native v3.4.8";
             ClientSize = new Size(460, 248);
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
@@ -275,7 +275,7 @@ namespace KaguraNativeUninstaller
             });
             header.Controls.Add(new Label
             {
-                Text = "v3.4.7 · 100% Pure Rust Native GPU",
+                Text = "v3.4.8 · 100% Pure Rust Native GPU",
                 Font = new Font("Segoe UI", 8.5f),
                 ForeColor = AccentDanger,
                 AutoSize = true,

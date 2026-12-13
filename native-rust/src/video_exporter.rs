@@ -990,6 +990,23 @@ impl VideoExporterManager {
             }
         };
 
+        // Pre-flight disk space guard so 1-hour+ exports never fail near the finish line due to full disk!
+        let est_duration_secs = if let Some(ref ap) = offline_audio_path {
+            read_wav_duration_secs(ap)
+                .or_else(|| crate::mixset_player::probe_audio_duration_secs(ap).map(|d| d.ceil() as u32))
+                .unwrap_or(duration_secs)
+        } else {
+            duration_secs
+        };
+        let needs_temp_mux = offline_audio_path.is_some()
+            || (offline_audio_path.is_none() && settings.fast_loop_boost && duration_secs > 30);
+        if let Err(disk_err) =
+            check_free_disk_space_for_export(&final_path, w, h, fps, settings.quality, est_duration_secs, needs_temp_mux)
+        {
+            *self.state.lock() = ExportState::Error(disk_err.clone());
+            return Err(disk_err);
+        }
+
         // Fast Loop Optimization: when NO music track is attached and duration > 30s with fast_loop_boost,
         // render an exact BPM-aligned cycle (~20–30s) at 100% 60 FPS and stream-copy (`-c copy`) in <1s!
         // When a music track IS attached, render full duration so every kick/drop reacts to the real track!
@@ -1666,6 +1683,87 @@ fn mux_video_and_audio(
     }
 }
 
+#[cfg(target_os = "windows")]
+fn query_free_disk_bytes(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDiskFreeSpaceExW(
+            lp_directory_name: *const u16,
+            lp_free_bytes_available_to_caller: *mut u64,
+            lp_total_number_of_bytes: *mut u64,
+            lp_total_number_of_free_bytes: *mut u64,
+        ) -> i32;
+    }
+    let dir = if path.is_dir() {
+        path
+    } else {
+        path.parent().unwrap_or(path)
+    };
+    let wide: Vec<u16> = dir
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut avail = 0u64;
+    let mut total = 0u64;
+    let mut free = 0u64;
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut free) };
+    if ok != 0 { Some(avail) } else { None }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn query_free_disk_bytes(_path: &Path) -> Option<u64> {
+    None
+}
+
+/// Conservative lower-bound disk bytes required (final output + optional `.raw` temp file before mux/loop).
+fn estimate_min_export_bytes(
+    width: u32,
+    height: u32,
+    fps: u32,
+    quality: VideoExportQuality,
+    duration_secs: u32,
+    needs_temp_file: bool,
+) -> u64 {
+    let pixels = u64::from(width) * u64::from(height);
+    // Conservative compressed H.264/VP9 floor in bytes/sec (around 1/2 of typical bitrate to avoid false positives)
+    let base_bps_1080p60: u64 = match quality {
+        VideoExportQuality::High => 1_200_000,     // ~9.6 Mbps floor
+        VideoExportQuality::Balanced => 650_000,   // ~5.2 Mbps floor
+        VideoExportQuality::Compact => 350_000,    // ~2.8 Mbps floor
+    };
+    let res_scale = ((pixels as f64) / (1920.0 * 1080.0)).clamp(0.35, 3.5);
+    let fps_scale = if fps <= 35 { 0.65 } else { 1.0 };
+    let est_single = ((base_bps_1080p60 as f64) * res_scale * fps_scale * f64::from(duration_secs.max(1))) as u64;
+    let multiplier = if needs_temp_file { 2 } else { 1 };
+    est_single.saturating_mul(multiplier).saturating_add(150 * 1024 * 1024)
+}
+
+fn check_free_disk_space_for_export(
+    out_path: &Path,
+    width: u32,
+    height: u32,
+    fps: u32,
+    quality: VideoExportQuality,
+    duration_secs: u32,
+    needs_temp_file: bool,
+) -> Result<(), String> {
+    let Some(avail) = query_free_disk_bytes(out_path) else {
+        return Ok(());
+    };
+    let required = estimate_min_export_bytes(width, height, fps, quality, duration_secs, needs_temp_file);
+    if avail < required {
+        let avail_gb = (avail as f64) / (1024.0 * 1024.0 * 1024.0);
+        let req_gb = (required as f64) / (1024.0 * 1024.0 * 1024.0);
+        return Err(format!(
+            "Ổ đĩa lưu video không đủ dung lượng trống (còn {avail_gb:.2} GB, cần tối thiểu ~{req_gb:.2} GB cho video {} phút). Hãy chọn ổ đĩa khác hoặc giảm độ phân giải/chất lượng.",
+            (duration_secs / 60).max(1)
+        ));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn preanalyze_audio_for_offline_render(
     audio_path: &Path,
@@ -1676,48 +1774,34 @@ fn preanalyze_audio_for_offline_render(
     ai_profile: crate::audio_dsp::AiGenreProfile,
     initial_shader_id: &str,
     scene_hold_secs: f32,
+    cancel: &Arc<AtomicBool>,
 ) -> Result<(Vec<crate::gpu_stage::OfflineAudioFrameData>, u32), String> {
-    let (mono, sr, dur_secs) = crate::mixset_player::decode_audio_file_mono(audio_path)?;
-    if mono.is_empty() {
-        return Err("Tệp nhạc không có dữ liệu âm thanh".to_owned());
-    }
-    let mut dsp = crate::audio_dsp::DspProcessor::new(sr, crate::audio_dsp::AudioMode::Loopback);
     let dt = 1.0_f64 / f64::from(fps.max(1));
     let dt_f = dt as f32;
-    let samples_per_frame = ((sr as f64) * dt).round().max(1.0) as usize;
-    let total_frames = ((dur_secs as f64) * f64::from(fps.max(1))).ceil().max(f64::from(fps.max(1))) as u64;
-    let exact_secs = dur_secs.ceil().max(1.0) as u32;
     let sens = sensitivity.clamp(0.1, 2.0);
     let spec_gain = (0.45 + 0.55 * sens).clamp(0.5, 1.55);
     let rel_tau = (0.045 + bg_release.clamp(0.15, 1.20) * 0.145).clamp(0.055, 0.220);
 
-    let mut out = Vec::with_capacity(total_frames as usize);
-    let mut cursor = 0usize;
-    let mut chunk_buf = Vec::with_capacity(samples_per_frame);
+    let mut out: Vec<crate::gpu_stage::OfflineAudioFrameData> = Vec::with_capacity(18_000);
+    let mut dsp_opt: Option<crate::audio_dsp::DspProcessor> = None;
+    let mut samples_per_frame = 800usize;
+    let mut pending: Vec<f32> = Vec::with_capacity(16_384);
+    let mut frame_idx = 0u64;
     let mut punch_env = 0.0_f32;
     let mut bass_env = 0.0_f32;
 
-    // Embedded Neural Local AI choreography tracker across the entire music track (< 3ms total!)
+    // Embedded Neural Local AI choreography tracker across the entire music track (O(1) streaming RAM!)
     let mut prev_bp = 0.0_f32;
     let mut beats = 0u32;
     let mut bars = 0u32;
-    let mut last_ai_secs = -10.0_f32;
+    let mut last_ai_secs = -10.0_f64;
     let mut cur_shader = initial_shader_id.to_owned();
     let mut ai_seed = 1usize;
-    let hold = scene_hold_secs.clamp(2.0, 15.0);
+    let hold = f64::from(scene_hold_secs.clamp(2.0, 15.0));
 
-    for frame_idx in 0..total_frames {
-        chunk_buf.clear();
-        for _ in 0..samples_per_frame {
-            if cursor < mono.len() {
-                chunk_buf.push(mono[cursor]);
-                cursor += 1;
-            } else {
-                chunk_buf.push(0.0);
-            }
-        }
+    let mut process_one_frame = |dsp: &mut crate::audio_dsp::DspProcessor, chunk: &[f32]| {
         let now = (frame_idx as f64) * dt;
-        dsp.push_samples(&chunk_buf);
+        dsp.push_samples(chunk);
         let fr = dsp.process(now, dt);
 
         // Apply the exact same Trapcode Sound Keys attack/release smoothing envelopes as the live app!
@@ -1759,9 +1843,8 @@ fn preanalyze_audio_for_offline_render(
         prev_bp = bp;
 
         if ai_auto_copilot {
-            let now_f = now as f32;
             let is_drop = fr.drop_impulse > 0.72 || matches!(fr.song_section, crate::audio_dsp::SongSection::Drop);
-            if (is_8bar_cue || is_drop) && (now_f - last_ai_secs) >= hold {
+            if (is_8bar_cue || is_drop) && (now - last_ai_secs) >= hold {
                 let dec = crate::embedded_ai::infer_embedded_scene(
                     &fr,
                     ai_profile,
@@ -1771,7 +1854,7 @@ fn preanalyze_audio_for_offline_render(
                     Instant::now(),
                 );
                 ai_seed = ai_seed.wrapping_add(1);
-                last_ai_secs = now_f;
+                last_ai_secs = now;
                 cur_shader = dec.shader_id.clone();
                 ai_cue = Some(crate::gpu_stage::OfflineAiCue {
                     mood_id: format!("{:?}", dec.mood).to_lowercase(),
@@ -1801,7 +1884,40 @@ fn preanalyze_audio_for_offline_render(
             audio_bytes,
             ai_cue,
         });
+        frame_idx += 1;
+    };
+
+    let (_sr, _total_samples, dur_secs) = crate::mixset_player::stream_decode_audio_mono(audio_path, |chunk, sr| {
+        if cancel.load(Ordering::Acquire) {
+            return Err("Cancelled".to_owned());
+        }
+        let dsp = dsp_opt.get_or_insert_with(|| {
+            samples_per_frame = (f64::from(sr) * dt).round().max(1.0) as usize;
+            crate::audio_dsp::DspProcessor::new(sr, crate::audio_dsp::AudioMode::Loopback)
+        });
+        pending.extend_from_slice(chunk);
+        let mut consumed = 0usize;
+        while pending.len().saturating_sub(consumed) >= samples_per_frame {
+            process_one_frame(dsp, &pending[consumed..consumed + samples_per_frame]);
+            consumed += samples_per_frame;
+        }
+        if consumed > 0 {
+            pending.drain(..consumed);
+        }
+        Ok(())
+    })?;
+
+    if !pending.is_empty() {
+        if let Some(dsp) = dsp_opt.as_mut() {
+            pending.resize(samples_per_frame, 0.0);
+            process_one_frame(dsp, &pending);
+        }
     }
+
+    if out.is_empty() {
+        return Err("Tệp nhạc không có dữ liệu âm thanh".to_owned());
+    }
+    let exact_secs = dur_secs.ceil().max(1.0) as u32;
     Ok((out, exact_secs))
 }
 
@@ -1921,7 +2037,7 @@ fn run_offline_direct_worker(
     let mut total_frames = u64::from(loop_secs) * u64::from(fps);
     let mut effective_secs = target_secs;
 
-    // Pre-analyze the ENTIRE music track (+ Embedded Neural Local AI cues) so the exported video matches live 100%!
+    // Pre-analyze the ENTIRE music track (+ Embedded Neural Local AI cues) with O(1) streaming RAM!
     if let Some(audio_p) = offline_audio_path {
         let (frames, audio_secs) = preanalyze_audio_for_offline_render(
             audio_p,
@@ -1932,6 +2048,7 @@ fn run_offline_direct_worker(
             job.ai_profile,
             &job.shader.id,
             job.scene_hold_secs,
+            cancel,
         )?;
         total_frames = frames.len() as u64;
         effective_secs = audio_secs;
@@ -2934,5 +3051,38 @@ mod tests {
             60,
             VideoExportQuality::Balanced,
         ));
+    }
+
+    #[test]
+    fn estimate_min_export_bytes_scales_for_one_hour_and_streaming_preanalysis_works() {
+        let one_hr_1080 = estimate_min_export_bytes(1920, 1080, 60, VideoExportQuality::Balanced, 3600, true);
+        let one_hr_4k = estimate_min_export_bytes(3840, 2160, 60, VideoExportQuality::High, 3600, true);
+        assert!(one_hr_1080 > 3_000_000_000, "1h 1080p estimate too small: {one_hr_1080}");
+        assert!(one_hr_4k > one_hr_1080 * 3, "1h 4K estimate should exceed 1080p significantly");
+
+        let tmp = std::env::temp_dir().join("kagura_test_stream_preanalyze.wav");
+        let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(4);
+        let stop = Arc::new(AtomicBool::new(false));
+        AUDIO_REC_SAMPLE_RATE.store(48_000, Ordering::Relaxed);
+        tx.send(vec![0.25; 48_000]).unwrap();
+        drop(tx);
+        let _ = run_wav_writer_worker(tmp.clone(), rx, stop);
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (frames, secs) = preanalyze_audio_for_offline_render(
+            &tmp,
+            60,
+            1.0,
+            0.45,
+            true,
+            crate::audio_dsp::AiGenreProfile::default(),
+            "zen_01",
+            6.0,
+            &cancel,
+        )
+        .expect("streaming preanalysis should succeed");
+        assert!((58..=62).contains(&frames.len()), "expected ~60 frames for 1s audio, got {}", frames.len());
+        assert_eq!(secs, 1);
+        let _ = fs::remove_file(&tmp);
     }
 }

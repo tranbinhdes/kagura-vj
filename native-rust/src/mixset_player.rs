@@ -318,8 +318,8 @@ pub fn probe_audio_duration_secs(path: &Path) -> Option<f32> {
     }
 }
 
-/// Decodes any supported audio file (MP3/WAV/FLAC/OGG/M4A/AAC) into mono `f32` PCM + sample rate + duration
-/// for fast offline DSP beat pre-analysis before GPU video export.
+/// Decodes any supported audio file (MP3/WAV/FLAC/OGG/M4A/AAC) into mono `f32` PCM + sample rate + duration.
+#[allow(dead_code)]
 pub fn decode_audio_file_mono(path: &Path) -> Result<(Vec<f32>, u32, f32), String> {
     let decoded = decode_audio_file(path)?;
     let frames = decoded.stereo_pcm.len() / 2;
@@ -328,6 +328,101 @@ pub fn decode_audio_file_mono(path: &Path) -> Result<(Vec<f32>, u32, f32), Strin
         mono.push((ch[0] + ch[1]) * 0.5);
     }
     Ok((mono, decoded.sample_rate, decoded.duration_secs))
+}
+
+/// Streams any supported audio file (MP3/WAV/FLAC/OGG/M4A/AAC) packet-by-packet as mono `f32` chunks
+/// with O(1) memory footprint (~32 KB buffer instead of ~2.5 GB RAM for 1-hour mixsets!).
+/// Returns `(sample_rate, total_samples, duration_secs)`.
+pub fn stream_decode_audio_mono<F>(
+    path: &Path,
+    mut on_chunk: F,
+) -> Result<(u32, u64, f64), String>
+where
+    F: FnMut(&[f32], u32) -> Result<(), String>,
+{
+    let file = File::open(path).map_err(|e| format!("Không thể mở file âm thanh: {e}"))?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+
+    let probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .map_err(|e| format!("Định dạng âm thanh không hỗ trợ: {e}"))?;
+
+    let mut format = probed.format;
+    let track = format
+        .default_track()
+        .ok_or_else(|| "Không tìm thấy luồng âm thanh trong file".to_owned())?;
+    let track_id = track.id;
+    let codec_params = track.codec_params.clone();
+    let sample_rate = codec_params.sample_rate.unwrap_or(48_000).max(8_000);
+
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&codec_params, &DecoderOptions::default())
+        .map_err(|e| format!("Không thể khởi tạo bộ giải mã âm thanh: {e}"))?;
+
+    let mut sample_buf: Option<SampleBuffer<f32>> = None;
+    let mut mono_buf: Vec<f32> = Vec::with_capacity(8192);
+    let mut total_samples: u64 = 0;
+
+    loop {
+        let packet = match format.next_packet() {
+            Ok(p) => p,
+            Err(SymphoniaError::IoError(_)) => break,
+            Err(SymphoniaError::ResetRequired) => {
+                decoder.reset();
+                continue;
+            }
+            Err(_) => break,
+        };
+        if packet.track_id() != track_id {
+            continue;
+        }
+        match decoder.decode(&packet) {
+            Ok(audio_buf) => {
+                let spec = *audio_buf.spec();
+                let ch = spec.channels.count().max(1);
+                let capacity = audio_buf.capacity() as u64;
+                if sample_buf.as_ref().map(|b| b.capacity() < audio_buf.capacity()).unwrap_or(true) {
+                    sample_buf = Some(SampleBuffer::<f32>::new(capacity, spec));
+                }
+                if let Some(sbuf) = &mut sample_buf {
+                    sbuf.copy_interleaved_ref(audio_buf);
+                    let samples = sbuf.samples();
+                    let frames = samples.len() / ch;
+                    mono_buf.clear();
+                    mono_buf.reserve(frames);
+                    if ch == 1 {
+                        mono_buf.extend_from_slice(samples);
+                    } else {
+                        for f in 0..frames {
+                            let base = f * ch;
+                            mono_buf.push((samples[base] + samples[base + 1]) * 0.5);
+                        }
+                    }
+                    if !mono_buf.is_empty() {
+                        total_samples = total_samples.saturating_add(mono_buf.len() as u64);
+                        on_chunk(&mono_buf, sample_rate)?;
+                    }
+                }
+            }
+            Err(SymphoniaError::DecodeError(_)) => continue,
+            Err(_) => break,
+        }
+    }
+
+    if total_samples == 0 {
+        return Err("File âm thanh rỗng hoặc không có dữ liệu PCM".to_owned());
+    }
+    let duration_secs = (total_samples as f64) / f64::from(sample_rate);
+    Ok((sample_rate, total_samples, duration_secs))
 }
 
 #[allow(clippy::too_many_arguments)]

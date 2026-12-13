@@ -3057,39 +3057,41 @@ where
     let pack_h = ring.pack_h as usize;
     let mut nv12_buf = vec![0u8; row_bytes * pack_h];
 
-    let dt = 1.0_f32 / (fps.max(1) as f32);
+    let dt = 1.0_f64 / f64::from(fps.max(1));
     let bpm = spec.bpm.clamp(60.0, 200.0);
     let fw = state.targets.width as f32;
     let fh = state.targets.height as f32;
 
     // Live-parity choreography state (Auto-Cycle every 8 bars + Drop triggers + GPU Transitions + Text FX cycle!)
+    // Use f64 accumulators so 1-hour to 4-hour exports (216k–864k frames) have ZERO floating-point drift!
     let mut in_flight_slot: Option<(usize, u64)> = None;
     let mut audio_bytes = [0u8; 128];
-    let mut audio_time = 0.0_f32;
-    let base_spd = spec.motion_base_speed.clamp(0.25, 2.0);
-    let spd_react = spec.motion_speed_react.clamp(0.0, 2.0);
-    let hold_secs = spec.scene_hold_secs.clamp(1.5, 15.0);
+    let mut audio_time = 0.0_f64;
+    let base_spd = f64::from(spec.motion_base_speed.clamp(0.25, 2.0));
+    let spd_react = f64::from(spec.motion_speed_react.clamp(0.0, 2.0));
+    let hold_secs = f64::from(spec.scene_hold_secs.clamp(1.5, 15.0));
     let ov_cycle_bars = spec.overlay_cycle_bars.max(4);
 
     let mut prev_beat_phase = 0.0_f32;
     let mut beat_count = 0u32;
     let mut bar_count = 0u32;
-    let mut last_switch_wall_t = -10.0_f32;
-    let mut active_trans: Option<(f32, OfflineTransitionEntry)> = None; // (start_wall_t, entry)
+    let mut last_switch_wall_t = -10.0_f64;
+    let mut active_trans: Option<(f64, OfflineTransitionEntry)> = None; // (start_wall_t, entry)
     let mut trans_cursor = 0usize;
     let mut cur_pfx_idx = spec.post_fx_idx;
     let mut cur_pfx_params = spec.post_fx_params;
     let mut pfx_cursor = 0usize;
     let mut cur_ov_style = spec.overlay_fx_style % 5;
-    let mut active_hypes: Vec<(u32, f32, f32)> = Vec::with_capacity(4); // (gpu_id, started_wall_t, duration_secs)
+    let mut active_hypes: Vec<(u32, f64, f64)> = Vec::with_capacity(4); // (gpu_id, started_wall_t, duration_secs)
     let mut hype_cursor = 0usize;
-    let mut last_hype_wall_t = -10.0_f32;
+    let mut last_hype_wall_t = -10.0_f64;
 
     for frame_idx in 0..total_frames {
         if cancel.load(Ordering::Acquire) {
             break;
         }
-        let wall_t = (frame_idx as f32) * dt;
+        let wall_t = (frame_idx as f64) * dt;
+        let wall_tf = wall_t as f32;
         let (frame_bpm, beat_phase, bass_env, mid_env, high_env, energy, kick_env, drop_imp, ai_cue_opt) =
             if let Some(track_frames) = &spec.preanalyzed_audio {
                 if !track_frames.is_empty() {
@@ -3111,21 +3113,21 @@ where
                 }
             } else {
                 // Simple automatic BPM-locked beat animation when no music file is selected
-                let beat_total = wall_t * (bpm / 60.0);
-                let bp = beat_total.fract();
+                let beat_total = wall_t * (f64::from(bpm) / 60.0);
+                let bp = beat_total.fract() as f32;
                 let ke = (-bp * 7.5).exp();
                 let be = (0.35 + 0.65 * ke) * spec.bg_bounce.clamp(0.0, 1.5);
-                let me = 0.42 + 0.30 * (beat_total * std::f32::consts::PI).sin().abs();
-                let he = 0.36 + 0.34 * (beat_total * std::f32::consts::TAU + 0.7).sin().abs();
+                let me = 0.42 + 0.30 * ((beat_total * std::f64::consts::PI).sin().abs() as f32);
+                let he = 0.36 + 0.34 * ((beat_total * std::f64::consts::TAU + 0.7).sin().abs() as f32);
                 let en = (0.55 + 0.35 * ke).clamp(0.0, 1.0);
                 for i in 0..64 {
                     let fi = (i as f32) / 63.0;
                     let wave = if fi < 0.22 {
                         ke * (1.0 - fi * 2.2)
                     } else if fi < 0.65 {
-                        me * (0.6 + 0.4 * ((fi * 14.0 - wall_t * 3.5).sin().abs()))
+                        me * (0.6 + 0.4 * ((fi * 14.0 - wall_tf * 3.5).sin().abs()))
                     } else {
-                        he * (0.5 + 0.5 * ((fi * 22.0 + wall_t * 5.0).cos().abs()))
+                        he * (0.5 + 0.5 * ((fi * 22.0 + wall_tf * 5.0).cos().abs()))
                     };
                     let v = (wave.clamp(0.0, 1.0) * 255.0) as u8;
                     audio_bytes[i] = v;
@@ -3246,7 +3248,7 @@ where
                 if spec.hype_enabled && !spec.hype_pool.is_empty() && (wall_t - last_hype_wall_t) >= 2.8 {
                     let (gid, dur) = spec.hype_pool[hype_cursor % spec.hype_pool.len()];
                     hype_cursor = hype_cursor.wrapping_add(1);
-                    active_hypes.push((gid, wall_t, dur.max(1.5)));
+                    active_hypes.push((gid, wall_t, f64::from(dur.max(1.5))));
                     last_hype_wall_t = wall_t;
                 }
             }
@@ -3274,7 +3276,7 @@ where
             {
                 let (gid, dur) = spec.hype_pool[hype_cursor % spec.hype_pool.len()];
                 hype_cursor = hype_cursor.wrapping_add(1);
-                active_hypes.push((gid, wall_t, dur.max(1.2)));
+                active_hypes.push((gid, wall_t, f64::from(dur.max(1.2))));
                 last_hype_wall_t = wall_t;
             }
         }
@@ -3287,7 +3289,7 @@ where
         {
             let (gid, dur) = spec.hype_pool[hype_cursor % spec.hype_pool.len()];
             hype_cursor = hype_cursor.wrapping_add(1);
-            active_hypes.push((gid, wall_t, dur.max(1.4)));
+            active_hypes.push((gid, wall_t, f64::from(dur.max(1.4))));
             last_hype_wall_t = wall_t;
         }
         active_hypes.retain(|&(_, st, dur)| (wall_t - st) < dur);
@@ -3297,8 +3299,8 @@ where
         if spec.hype_enabled {
             let mut filled = 0usize;
             for &(gid, st, dur) in active_hypes.iter().rev() {
-                let elapsed = (wall_t - st).max(0.0);
-                let prog = (elapsed / dur.max(0.1)).clamp(0.0, 1.0);
+                let elapsed = (wall_t - st).max(0.0) as f32;
+                let prog = (elapsed / (dur.max(0.1) as f32)).clamp(0.0, 1.0);
                 let env_in = (elapsed * 7.0).clamp(0.0, 1.0);
                 let env_out = ((1.0 - prog) * 4.5).clamp(0.0, 1.0);
                 let env = (env_in * env_out).clamp(0.0, 1.0);
@@ -3320,7 +3322,7 @@ where
         }
 
         let (trans_algo, trans_t, trans_params) = if let Some((st_t, tr)) = &active_trans {
-            let p = ((wall_t - *st_t) / tr.duration_secs.max(0.15)).clamp(0.0, 1.0);
+            let p = ((wall_t - *st_t) / f64::from(tr.duration_secs.max(0.15))).clamp(0.0, 1.0) as f32;
             if p >= 1.0 {
                 active_trans = None;
                 (0.0, 1.0, [0.42, 0.025, 1.0, 1.0])
@@ -3331,16 +3333,17 @@ where
             (0.0, 1.0, [0.42, 0.025, 1.0, 1.0])
         };
 
-        // Forward-only AE Timewarp integration matching live app motion settings 100%
+        // Forward-only AE Timewarp integration in f64 (0% drift over 1–4 hour exports!)
         let react = if spec.motion_beat_speed_sync {
-            1.0 + kick_env * spd_react * 0.65
+            1.0 + f64::from(kick_env) * spd_react * 0.65
         } else {
             1.0
         };
         audio_time += dt * base_spd * react;
+        let audio_tf = audio_time as f32;
 
         let ua = GpuUniforms {
-            time_res: [audio_time, frame_bpm, fw, fh],
+            time_res: [audio_tf, frame_bpm, fw, fh],
             audio0: [beat_phase, bass_env.clamp(0.0, 1.6), mid_env, high_env],
             audio1: [energy, kick_env.clamp(0.0, 1.6), drop_imp, spec.intensity],
             flags: [
@@ -3355,7 +3358,7 @@ where
         };
         let drop_flash = if drop_imp > 0.65 { (drop_imp - 0.65) * 1.1 } else { 0.0 };
         let post_u = PostCompositeUniforms {
-            res_time: [fw, fh, audio_time, beat_phase],
+            res_time: [fw, fh, audio_tf, beat_phase],
             mode_trans: [cur_pfx_idx, 0.0, trans_algo, trans_t],
             audio_dyn: [kick_env, drop_imp, kick_env, bass_env],
             audio_cfg: [
@@ -3387,7 +3390,7 @@ where
                 if has_overlay { 1.0 } else { 0.0 },
                 if spec.target_srgb { 1.0 } else { 0.0 },
             ],
-            ov_fx: [text_zoom, wall_t, text_punch, cur_ov_style as f32],
+            ov_fx: [text_zoom, wall_tf, text_punch, cur_ov_style as f32],
         };
 
         queue.write_buffer(&state.uniform_buf_a, 0, bytemuck::bytes_of(&ua));
