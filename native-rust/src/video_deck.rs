@@ -834,6 +834,17 @@ pub fn locate_media_tool(name: &str) -> Option<PathBuf> {
                 }
             }
         }
+        if let Ok(home) = std::env::var("HOME") {
+            let app_bin = PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("KAGURA-VJ-Native")
+                .join("bin")
+                .join(&bin_name);
+            if app_bin.is_file() {
+                return Some(app_bin);
+            }
+        }
         for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin", "/usr/bin"] {
             let cand = Path::new(dir).join(&bin_name);
             if cand.is_file() {
@@ -853,7 +864,9 @@ pub fn locate_media_tool(name: &str) -> Option<PathBuf> {
             PathBuf::from("/run/current-system/sw/bin"),
         ];
         if let Ok(home) = std::env::var("HOME") {
-            dirs.push(PathBuf::from(home).join(".local").join("bin"));
+            let hp = PathBuf::from(home);
+            dirs.push(hp.join(".local").join("bin"));
+            dirs.push(hp.join(".local").join("share").join("kagura-vj").join("bin"));
         }
         for dir in dirs {
             let cand = dir.join(&bin_name);

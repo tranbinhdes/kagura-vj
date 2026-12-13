@@ -12,7 +12,7 @@
 param(
     [string]$ProjectRoot = '',
     [string]$ReleaseBin = '',
-    [string]$Version = '3.4.1',
+    [string]$Version = '3.4.2',
     [string]$FfmpegBin = ''
 )
 

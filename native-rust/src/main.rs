@@ -81,9 +81,9 @@ use crate::ui_labels::{
 };
 use crate::video_deck::{VideoBlendMode, VideoDeckManager};
 use crate::video_exporter::{
-    ffmpeg_missing_hint, render_export_brand_overlay_rgba, reveal_in_file_manager, ExportOverlayImage, ExportState,
-    FfmpegInstallState, VideoExportFormat, VideoExportMode, VideoExportQuality, VideoExportResolution,
-    VideoExporterManager,
+    ffmpeg_missing_hint, render_export_brand_overlay_rgba, reveal_in_file_manager, AudioImportState,
+    ExportOverlayImage, ExportState, FfmpegInstallState, VideoExportFormat, VideoExportMode, VideoExportQuality,
+    VideoExportResolution, VideoExporterManager,
 };
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -853,6 +853,10 @@ struct KaguraNativeApp {
     export_overlay_cache: Option<Arc<ExportOverlayImage>>,
     export_overlay_sig: String,
     export_overlay_seq: u64,
+    export_url_input_open: bool,
+    export_url_text: String,
+    export_audio_display_title: String,
+    audio_import_for_mixset: bool,
     prewarm_pause_until: Instant,
 
     // Non-Repeating Shuffle-Bag + Archetype History Deck & Minimum Visual Hold Guard
@@ -1174,6 +1178,10 @@ impl KaguraNativeApp {
             export_overlay_cache: None,
             export_overlay_sig: String::new(),
             export_overlay_seq: 0,
+            export_url_input_open: false,
+            export_url_text: String::new(),
+            export_audio_display_title: String::new(),
+            audio_import_for_mixset: false,
             prewarm_pause_until: now,
             ai_busy: false,
             ai_waking: false,
@@ -5131,6 +5139,33 @@ impl KaguraNativeApp {
                                         }
                                     }
                                 }
+                                let imp_busy = matches!(
+                                    self.video_exporter.audio_import_state(),
+                                    AudioImportState::Working(_)
+                                );
+                                if seg_btn_sized(
+                                    ui,
+                                    [96.0, 25.0],
+                                    false,
+                                    tr(lang, "Từ Video…", "From Video…"),
+                                    tr(
+                                        lang,
+                                        "Tách âm thanh từ tệp video MP4/MOV/MKV để phát trên Mixset",
+                                        "Extract audio from MP4/MOV/MKV video for Mixset playback",
+                                    ),
+                                ) && !imp_busy
+                                {
+                                    if let Some(vpath) = rfd::FileDialog::new()
+                                        .add_filter(
+                                            "Video",
+                                            &["mp4", "mov", "mkv", "webm", "avi", "flv", "ts", "m4v"],
+                                        )
+                                        .pick_file()
+                                    {
+                                        self.audio_import_for_mixset = true;
+                                        self.video_exporter.start_extract_audio_from_video(vpath);
+                                    }
+                                }
                                 if ms.loaded {
                                     ui.label(egui::RichText::new(&ms.file_name).size(11.0).strong().color(COL_INK));
                                     let play_lbl = if ms.playing {
@@ -5765,6 +5800,21 @@ impl KaguraNativeApp {
     }
 
     fn render_video_export_modal(&mut self, ctx: &egui::Context) {
+        // Poll any completed background video/URL audio import (for either Mixset Deck or Export Modal)
+        if let Some((wav_path, title, dur_secs)) = self.video_exporter.take_ready_imported_audio() {
+            if self.audio_import_for_mixset {
+                self.audio_import_for_mixset = false;
+                if let Err(e) = self.mixset_player.load_file(&wav_path) {
+                    self.audio_status_note = e;
+                }
+            } else {
+                self.profile.stage.video_export.offline_audio_path = wav_path.to_string_lossy().into_owned();
+                self.profile.stage.video_export.auto_stop_secs = dur_secs.clamp(3, 14_400);
+                self.export_audio_display_title = title;
+                self.export_url_input_open = false;
+                self.store.save_if_changed_async(&self.profile);
+            }
+        }
         if !self.video_export_open {
             return;
         }
@@ -5773,7 +5823,9 @@ impl KaguraNativeApp {
         let mut open = self.video_export_open;
         let is_rec = self.video_exporter.is_recording();
         let is_offline = self.video_exporter.is_offline_rendering();
-        let is_busy = is_rec || is_offline;
+        let audio_imp_state = self.video_exporter.audio_import_state();
+        let is_audio_importing = matches!(audio_imp_state, AudioImportState::Working(_));
+        let is_busy = is_rec || is_offline || is_audio_importing;
         let export_state = self.video_exporter.state();
         let ff_ok = self.video_exporter.is_ffmpeg_available();
         let ff_install_state = self.video_exporter.ffmpeg_install_state();
@@ -5797,8 +5849,8 @@ impl KaguraNativeApp {
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .min_width(600.0)
-        .max_width(600.0)
+        .min_width(648.0)
+        .max_width(648.0)
         .frame(
             egui::Frame::window(&ctx.style())
                 .fill(egui::Color32::from_rgb(17, 19, 25))
@@ -5807,7 +5859,7 @@ impl KaguraNativeApp {
                 .inner_margin(egui::Margin::same(16)),
         )
         .show(ctx, |ui| {
-            ui.set_min_width(568.0);
+            ui.set_min_width(616.0);
             ui.spacing_mut().item_spacing.y = 10.0;
 
             // 1) Engine Status Card (Full-Width) + 1-Click FFmpeg Auto-Installer
@@ -6144,7 +6196,7 @@ impl KaguraNativeApp {
                                 }
                                 ui.end_row();
 
-                                // Music Track for Offline Direct Mode (auto beat pre-analysis + audio mux)
+                                // Music Track for Offline Direct Mode (Audio file, Video extraction, or Online Platform URL)
                                 if is_direct_mode {
                                     ui.label(
                                         egui::RichText::new(tr(lang, "Nhạc đập nhịp", "Music track"))
@@ -6152,77 +6204,168 @@ impl KaguraNativeApp {
                                             .color(COL_INK_SEC),
                                     );
                                     let audio_p = self.profile.stage.video_export.offline_audio_path.clone();
-                                    let has_audio = !audio_p.trim().is_empty() && std::path::Path::new(audio_p.trim()).is_file();
+                                    let has_audio =
+                                        !audio_p.trim().is_empty() && std::path::Path::new(audio_p.trim()).is_file();
                                     let audio_display = if has_audio {
-                                        std::path::Path::new(audio_p.trim())
-                                            .file_name()
-                                            .and_then(|n| n.to_str())
-                                            .unwrap_or(&audio_p)
-                                            .to_owned()
+                                        if !self.export_audio_display_title.trim().is_empty() {
+                                            self.export_audio_display_title.clone()
+                                        } else {
+                                            std::path::Path::new(audio_p.trim())
+                                                .file_name()
+                                                .and_then(|n| n.to_str())
+                                                .unwrap_or(&audio_p)
+                                                .to_owned()
+                                        }
                                     } else {
                                         tr(
                                             lang,
-                                            "Không chọn (đập nhịp BPM tự động)",
-                                            "None (simple auto BPM beat)",
+                                            "Chưa chọn (đập BPM tự động)",
+                                            "None (auto BPM beat)",
                                         )
                                         .to_owned()
                                     };
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 6.0;
-                                        egui::Frame::NONE
-                                            .fill(egui::Color32::from_rgb(14, 16, 21))
-                                            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(48, 53, 68)))
-                                            .corner_radius(6.0)
-                                            .inner_margin(egui::Margin::symmetric(8, 4))
-                                            .show(ui, |ui| {
-                                                ui.set_min_width(if has_audio { 236.0 } else { 296.0 });
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(&audio_display)
-                                                            .size(10.8)
-                                                            .color(if has_audio { COL_POSITIVE } else { COL_INK_MUTED }),
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 5.0;
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 5.0;
+                                            egui::Frame::NONE
+                                                .fill(egui::Color32::from_rgb(14, 16, 21))
+                                                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(48, 53, 68)))
+                                                .corner_radius(6.0)
+                                                .inner_margin(egui::Margin::symmetric(8, 4))
+                                                .show(ui, |ui| {
+                                                    ui.set_min_width(if has_audio { 168.0 } else { 206.0 });
+                                                    ui.set_max_width(if has_audio { 168.0 } else { 206.0 });
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(&audio_display)
+                                                                .size(10.6)
+                                                                .color(if has_audio { COL_POSITIVE } else { COL_INK_MUTED }),
+                                                        )
+                                                        .truncate(),
                                                     )
-                                                    .truncate(),
-                                                )
-                                                .on_hover_text(if has_audio { &audio_p } else { &audio_display });
-                                            });
-                                        let pick_audio = egui::Button::new(
-                                            egui::RichText::new(tr(lang, "Thêm nhạc...", "Add audio..."))
-                                                .size(11.0)
-                                                .color(COL_INK),
-                                        )
-                                        .fill(COL_RAISED)
-                                        .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(64, 70, 88)))
-                                        .corner_radius(6.0)
-                                        .min_size(egui::vec2(88.0, 24.0));
-                                        if ui.add(pick_audio).clicked() {
-                                            if let Some(p) = rfd::FileDialog::new()
-                                                .add_filter("Audio", &["mp3", "wav", "flac", "ogg", "m4a", "aac"])
-                                                .pick_file()
-                                            {
-                                                if let Ok((_, _, dur_s)) = crate::mixset_player::decode_audio_file_mono(&p) {
-                                                    let rounded = (dur_s.round() as u32).clamp(5, 14_400);
-                                                    self.profile.stage.video_export.auto_stop_secs = rounded;
-                                                }
-                                                self.profile.stage.video_export.offline_audio_path =
-                                                    p.to_string_lossy().into_owned();
-                                                self.store.save_if_changed_async(&self.profile);
-                                            }
-                                        }
-                                        if has_audio {
-                                            let clear_btn = egui::Button::new(
-                                                egui::RichText::new(tr(lang, "Bỏ", "Clear"))
-                                                    .size(11.0)
-                                                    .color(COL_DANGER_BRIGHT),
+                                                    .on_hover_text(if has_audio { &audio_p } else { &audio_display });
+                                                });
+                                            let pick_audio = egui::Button::new(
+                                                egui::RichText::new(tr(lang, "Chọn nhạc...", "Audio..."))
+                                                    .size(10.8)
+                                                    .color(COL_INK),
                                             )
                                             .fill(COL_RAISED)
                                             .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(64, 70, 88)))
                                             .corner_radius(6.0)
-                                            .min_size(egui::vec2(48.0, 24.0));
-                                            if ui.add(clear_btn).clicked() {
-                                                self.profile.stage.video_export.offline_audio_path.clear();
-                                                self.store.save_if_changed_async(&self.profile);
+                                            .min_size(egui::vec2(78.0, 24.0));
+                                            if ui.add(pick_audio).clicked() {
+                                                if let Some(p) = rfd::FileDialog::new()
+                                                    .add_filter("Audio", &["mp3", "wav", "flac", "ogg", "m4a", "aac"])
+                                                    .pick_file()
+                                                {
+                                                    if let Some(dur_s) =
+                                                        crate::mixset_player::probe_audio_duration_secs(&p)
+                                                    {
+                                                        self.profile.stage.video_export.auto_stop_secs =
+                                                            (dur_s.ceil() as u32).clamp(3, 14_400);
+                                                    } else if let Ok((_, _, dur_s)) =
+                                                        crate::mixset_player::decode_audio_file_mono(&p)
+                                                    {
+                                                        self.profile.stage.video_export.auto_stop_secs =
+                                                            (dur_s.ceil() as u32).clamp(3, 14_400);
+                                                    }
+                                                    self.export_audio_display_title = p
+                                                        .file_name()
+                                                        .and_then(|n| n.to_str())
+                                                        .unwrap_or_default()
+                                                        .to_owned();
+                                                    self.profile.stage.video_export.offline_audio_path =
+                                                        p.to_string_lossy().into_owned();
+                                                    self.video_exporter.clear_audio_import();
+                                                    self.store.save_if_changed_async(&self.profile);
+                                                }
                                             }
+                                            let from_vid_btn = egui::Button::new(
+                                                egui::RichText::new(tr(lang, "Từ Video...", "From Video..."))
+                                                    .size(10.8)
+                                                    .color(COL_INK),
+                                            )
+                                            .fill(COL_RAISED)
+                                            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(64, 70, 88)))
+                                            .corner_radius(6.0)
+                                            .min_size(egui::vec2(78.0, 24.0));
+                                            if ui.add(from_vid_btn).clicked() {
+                                                if let Some(vp) = rfd::FileDialog::new()
+                                                    .add_filter(
+                                                        "Video",
+                                                        &["mp4", "mov", "mkv", "webm", "avi", "flv", "ts", "m4v"],
+                                                    )
+                                                    .pick_file()
+                                                {
+                                                    self.audio_import_for_mixset = false;
+                                                    self.video_exporter.start_extract_audio_from_video(vp);
+                                                }
+                                            }
+                                            let from_url_btn = egui::Button::new(
+                                                egui::RichText::new(tr(lang, "Từ Link...", "From URL..."))
+                                                    .size(10.8)
+                                                    .color(if self.export_url_input_open {
+                                                        egui::Color32::WHITE
+                                                    } else {
+                                                        COL_INK
+                                                    }),
+                                            )
+                                            .fill(if self.export_url_input_open { COL_ACCENT } else { COL_RAISED })
+                                            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(64, 70, 88)))
+                                            .corner_radius(6.0)
+                                            .min_size(egui::vec2(70.0, 24.0));
+                                            if ui.add(from_url_btn).clicked() {
+                                                self.export_url_input_open = !self.export_url_input_open;
+                                                self.video_exporter.clear_audio_import();
+                                            }
+                                            if has_audio {
+                                                let clear_btn = egui::Button::new(
+                                                    egui::RichText::new(tr(lang, "Bỏ", "Clear"))
+                                                        .size(10.8)
+                                                        .color(COL_DANGER_BRIGHT),
+                                                )
+                                                .fill(COL_RAISED)
+                                                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(64, 70, 88)))
+                                                .corner_radius(6.0)
+                                                .min_size(egui::vec2(34.0, 24.0));
+                                                if ui.add(clear_btn).clicked() {
+                                                    self.profile.stage.video_export.offline_audio_path.clear();
+                                                    self.export_audio_display_title.clear();
+                                                    self.video_exporter.clear_audio_import();
+                                                    self.store.save_if_changed_async(&self.profile);
+                                                }
+                                            }
+                                        });
+
+                                        if self.export_url_input_open {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                ui.add(
+                                                    egui::TextEdit::singleline(&mut self.export_url_text)
+                                                        .desired_width(356.0)
+                                                        .hint_text(tr(
+                                                            lang,
+                                                            "Dán link YouTube, SoundCloud, TikTok, Facebook...",
+                                                            "Paste YouTube, SoundCloud, TikTok, Facebook URL...",
+                                                        )),
+                                                );
+                                                let dl_btn = egui::Button::new(
+                                                    egui::RichText::new(tr(lang, "Tải & tách nhạc", "Fetch Audio"))
+                                                        .size(10.8)
+                                                        .strong()
+                                                        .color(egui::Color32::WHITE),
+                                                )
+                                                .fill(COL_ACCENT)
+                                                .corner_radius(6.0)
+                                                .min_size(egui::vec2(104.0, 24.0));
+                                                if ui.add(dl_btn).clicked() {
+                                                    self.audio_import_for_mixset = false;
+                                                    self.video_exporter
+                                                        .start_download_audio_from_url(self.export_url_text.clone());
+                                                }
+                                            });
                                         }
                                     });
                                     ui.end_row();
@@ -6309,6 +6452,20 @@ impl KaguraNativeApp {
                 .inner_margin(egui::Margin::symmetric(12, 9))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
+                    if matches!(audio_imp_state, AudioImportState::Working(_)) {
+                        if let AudioImportState::Working(msg) = &audio_imp_state {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(egui::RichText::new(msg).size(11.3).strong().color(COL_CYAN));
+                            });
+                        }
+                    } else if let AudioImportState::Error(err) = &audio_imp_state {
+                        ui.label(
+                            egui::RichText::new(format!("! {err}"))
+                                .size(11.1)
+                                .color(COL_DANGER_BRIGHT),
+                        );
+                    } else {
                     match &export_state {
                         ExportState::Idle => {
                             let hint = if is_direct_mode {
@@ -6463,6 +6620,7 @@ impl KaguraNativeApp {
                             );
                         }
                     }
+                    }
                 });
 
             // 4) Action Footer Bar
@@ -6514,7 +6672,7 @@ impl KaguraNativeApp {
                     .fill(if ff_ok { COL_ACCENT } else { COL_RAISED })
                     .corner_radius(7.0)
                     .min_size(egui::vec2(170.0, 32.0));
-                    if ui.add_enabled(ff_ok, go_btn).clicked() {
+                    if ui.add_enabled(ff_ok && !is_audio_importing, go_btn).clicked() {
                         let spec = self.build_offline_render_spec();
                         let _ = self.video_exporter.start_offline_direct(
                             &self.profile.stage.video_export,
@@ -6526,7 +6684,7 @@ impl KaguraNativeApp {
 
                     if ui
                         .add_enabled(
-                            ff_ok,
+                            ff_ok && !is_audio_importing,
                             egui::Button::new(
                                 egui::RichText::new(tr(lang, "Xuất & Chọn tệp...", "Export to file..."))
                                     .size(11.5)
@@ -6587,7 +6745,7 @@ impl KaguraNativeApp {
 
                     if ui
                         .add_enabled(
-                            ff_ok,
+                            ff_ok && !is_audio_importing,
                             egui::Button::new(
                                 egui::RichText::new(tr(lang, "Ghi & Chọn tệp...", "Record to file..."))
                                     .size(11.5)
@@ -6801,10 +6959,10 @@ impl KaguraNativeApp {
                 ),
                 (
                     COL_POSITIVE,
-                    "Thêm Nhạc Đập Theo Nhịp Thực (MP3/WAV/FLAC) & Tự Động BPM",
-                    "Music Track Beat Pre-Analysis & Auto BPM Animation",
-                    "Bấm 'Thêm nhạc...' để tự động phân tích phổ 64 băng & nhịp trống Kick/Drop trước khi render và ghép thẳng nhạc vào video. Khi không chọn nhạc, visual tự động đập mượt theo nhịp BPM.",
-                    "Add any MP3/WAV/FLAC track to pre-analyze real 64-band spectrum & kicks before rendering and mux audio directly. Without a track, visuals animate smoothly to your BPM.",
+                    "Lấy Nhạc Từ Video & Nền Tảng Khác (YouTube / TikTok / SoundCloud)",
+                    "Extract Audio from Video & Online Platforms (YT / TikTok / SoundCloud)",
+                    "Bổ sung nút 'Từ Video...' tách âm thanh từ MP4/MOV/MKV/WebM và nút 'Từ Link...' tự tải nhạc từ YouTube, SoundCloud, TikTok, Facebook (tự cài yt-dlp lần đầu) rồi tự động đập đúng nhịp đến hết bài nhạc.",
+                    "Added 'From Video...' to extract audio from MP4/MOV/MKV/WebM and 'From URL...' to fetch tracks from YouTube, SoundCloud, TikTok, Facebook (auto-installs yt-dlp on first use) and beat-sync until track end.",
                 ),
                 (
                     COL_CYAN,

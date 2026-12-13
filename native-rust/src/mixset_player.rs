@@ -291,6 +291,33 @@ fn decode_audio_file(path: &Path) -> Result<DecodedTrack, String> {
     })
 }
 
+/// Fast O(1) header probe for audio track duration (seconds) without decoding full PCM on the UI thread.
+pub fn probe_audio_duration_secs(path: &Path) -> Option<f32> {
+    let file = File::open(path).ok()?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+    let probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .ok()?;
+    let track = probed.format.default_track()?;
+    let cp = &track.codec_params;
+    let sr = cp.sample_rate?;
+    let n_frames = cp.n_frames?;
+    if sr > 0 && n_frames > 0 {
+        Some((n_frames as f64 / sr as f64) as f32)
+    } else {
+        None
+    }
+}
+
 /// Decodes any supported audio file (MP3/WAV/FLAC/OGG/M4A/AAC) into mono `f32` PCM + sample rate + duration
 /// for fast offline DSP beat pre-analysis before GPU video export.
 pub fn decode_audio_file_mono(path: &Path) -> Result<(Vec<f32>, u32, f32), String> {

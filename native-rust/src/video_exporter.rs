@@ -493,6 +493,18 @@ pub enum FfmpegInstallState {
     Failed(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AudioImportState {
+    Idle,
+    Working(String),
+    Ready {
+        wav_path: PathBuf,
+        display_title: String,
+        duration_secs: u32,
+    },
+    Error(String),
+}
+
 struct ActiveExportSession {
     started_at: Instant,
     fps: u32,
@@ -510,6 +522,7 @@ pub struct VideoExporterManager {
     pub ffmpeg_path: Option<PathBuf>,
     hw_encoder: Arc<Mutex<HwH264Encoder>>,
     ffmpeg_install_state: Arc<Mutex<FfmpegInstallState>>,
+    audio_import_state: Arc<Mutex<AudioImportState>>,
     state: Arc<Mutex<ExportState>>,
     offline_cancel: Option<Arc<AtomicBool>>,
     session: Option<ActiveExportSession>,
@@ -529,6 +542,7 @@ impl VideoExporterManager {
             ffmpeg_path,
             hw_encoder,
             ffmpeg_install_state: Arc::new(Mutex::new(FfmpegInstallState::Idle)),
+            audio_import_state: Arc::new(Mutex::new(AudioImportState::Idle)),
             state: Arc::new(Mutex::new(ExportState::Idle)),
             offline_cancel: None,
             session: None,
@@ -536,6 +550,96 @@ impl VideoExporterManager {
             last_captured_frames: 0,
             last_dropped_frames: 0,
         }
+    }
+
+    pub fn audio_import_state(&self) -> AudioImportState {
+        self.audio_import_state.lock().clone()
+    }
+
+    pub fn clear_audio_import(&self) {
+        *self.audio_import_state.lock() = AudioImportState::Idle;
+    }
+
+    /// Consumes a completed video/URL audio import once applied to the UI profile.
+    pub fn take_ready_imported_audio(&self) -> Option<(PathBuf, String, u32)> {
+        let mut guard = self.audio_import_state.lock();
+        if let AudioImportState::Ready {
+            wav_path,
+            display_title,
+            duration_secs,
+        } = &*guard
+        {
+            let res = (wav_path.clone(), display_title.clone(), *duration_secs);
+            *guard = AudioImportState::Idle;
+            Some(res)
+        } else {
+            None
+        }
+    }
+
+    /// Extracts the audio track from any local video file (MP4, MOV, MKV, WebM, AVI, FLV)
+    /// into a clean 48 kHz 16-bit PCM WAV file in a background thread so UI never stalls.
+    pub fn start_extract_audio_from_video(&mut self, video_path: PathBuf) {
+        if matches!(*self.audio_import_state.lock(), AudioImportState::Working(_)) {
+            return;
+        }
+        let Some(ffmpeg) = self.ffmpeg_path.clone().or_else(|| locate_media_tool("ffmpeg")) else {
+            *self.audio_import_state.lock() = AudioImportState::Error(ffmpeg_missing_hint(false).to_owned());
+            return;
+        };
+        let fname = video_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("video")
+            .to_owned();
+        let st = Arc::clone(&self.audio_import_state);
+        *st.lock() = AudioImportState::Working(format!("Đang tách âm thanh từ '{fname}'..."));
+
+        let _ = thread::Builder::new()
+            .name("kagura-extract-video-audio".to_owned())
+            .spawn(move || match extract_audio_from_video_worker(&ffmpeg, &video_path) {
+                Ok((wav_path, display_title, duration_secs)) => {
+                    *st.lock() = AudioImportState::Ready {
+                        wav_path,
+                        display_title,
+                        duration_secs,
+                    };
+                }
+                Err(err) => {
+                    *st.lock() = AudioImportState::Error(err);
+                }
+            });
+    }
+
+    /// Downloads & extracts clean 48 kHz PCM WAV audio from YouTube, SoundCloud, TikTok, Facebook,
+    /// Bandcamp, Mixcloud, etc. via `yt-dlp` + `ffmpeg` (auto-installing `yt-dlp` on first use).
+    pub fn start_download_audio_from_url(&mut self, raw_url: String) {
+        if matches!(*self.audio_import_state.lock(), AudioImportState::Working(_)) {
+            return;
+        }
+        let trimmed = raw_url.trim().to_owned();
+        if let Err(err) = validate_media_url(&trimmed) {
+            *self.audio_import_state.lock() = AudioImportState::Error(err);
+            return;
+        }
+        let ffmpeg_opt = self.ffmpeg_path.clone().or_else(|| locate_media_tool("ffmpeg"));
+        let st = Arc::clone(&self.audio_import_state);
+        *st.lock() = AudioImportState::Working("Đang chuẩn bị tải nhạc từ liên kết...".to_owned());
+
+        let _ = thread::Builder::new()
+            .name("kagura-url-audio-import".to_owned())
+            .spawn(move || match download_audio_from_url_worker(ffmpeg_opt, &trimmed, &st) {
+                Ok((wav_path, display_title, duration_secs)) => {
+                    *st.lock() = AudioImportState::Ready {
+                        wav_path,
+                        display_title,
+                        duration_secs,
+                    };
+                }
+                Err(err) => {
+                    *st.lock() = AudioImportState::Error(err);
+                }
+            });
     }
 
     pub fn is_offline_rendering(&self) -> bool {
@@ -1920,6 +2024,345 @@ fn install_ffmpeg_for_user(state: &Arc<Mutex<FfmpegInstallState>>) -> Result<Pat
     }
 }
 
+fn validate_media_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("Vui lòng dán đường dẫn (URL) nhạc hoặc video.".to_owned());
+    }
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err("Liên kết phải bắt đầu bằng https:// hoặc http://".to_owned());
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("Liên kết không hợp lệ (chứa khoảng trắng hoặc ký tự điều khiển).".to_owned());
+    }
+    if trimmed.len() > 2048 {
+        return Err("Liên kết quá dài (tối đa 2048 ký tự).".to_owned());
+    }
+    Ok(())
+}
+
+fn kagura_user_bin_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            return PathBuf::from(local).join("KAGURA-VJ-Native").join("bin");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("KAGURA-VJ-Native")
+                .join("bin");
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join(".local").join("share").join("kagura-vj").join("bin");
+        }
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("bin")))
+        .unwrap_or_else(|| PathBuf::from("bin"))
+}
+
+fn kagura_audio_cache_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            return PathBuf::from(local).join("KAGURA-VJ-Native").join("audio_cache");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join("Library").join("Caches").join("KaguraVJ").join("audio");
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+            if !xdg.trim().is_empty() {
+                return PathBuf::from(xdg).join("kagura-vj").join("audio");
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join(".cache").join("kagura-vj").join("audio");
+        }
+    }
+    std::env::temp_dir().join("kagura_audio_cache")
+}
+
+fn sanitize_stem(raw: &str) -> String {
+    let mut s: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(40)
+        .collect();
+    if s.trim_matches('_').is_empty() {
+        s = "audio_track".to_owned();
+    }
+    s
+}
+
+/// Reads exact duration in seconds from a standard RIFF/WAVE PCM file in O(1) without decoding samples.
+fn read_wav_duration_secs(path: &Path) -> Option<u32> {
+    use std::io::Read;
+    let mut f = File::open(path).ok()?;
+    let file_len = f.metadata().ok()?.len();
+    let mut hdr = [0u8; 64];
+    let n = f.read(&mut hdr).ok()?;
+    if n < 36 || &hdr[0..4] != b"RIFF" || &hdr[8..12] != b"WAVE" {
+        return None;
+    }
+    // Locate "fmt " chunk and "data" chunk cleanly (handles optional LIST/INFO chunks before data)
+    let mut pos = 12usize;
+    let mut byte_rate = 0u32;
+    let mut data_bytes = 0u32;
+    let mut buf = vec![0u8; file_len.min(16 * 1024) as usize];
+    f.seek(SeekFrom::Start(0)).ok()?;
+    let read_n = f.read(&mut buf).ok()?;
+    while pos + 8 <= read_n {
+        let id = &buf[pos..pos + 4];
+        let sz = u32::from_le_bytes([buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]]) as usize;
+        if id == b"fmt " && pos + 8 + 12 <= read_n {
+            byte_rate = u32::from_le_bytes([buf[pos + 16], buf[pos + 17], buf[pos + 18], buf[pos + 19]]);
+        } else if id == b"data" {
+            data_bytes = sz as u32;
+            break;
+        }
+        pos = pos.saturating_add(8).saturating_add(sz + (sz & 1));
+    }
+    if byte_rate == 0 {
+        return None;
+    }
+    let effective_data = if data_bytes > 0 {
+        u64::from(data_bytes)
+    } else {
+        file_len.saturating_sub(44)
+    };
+    let secs = ((effective_data as f64) / f64::from(byte_rate)).ceil().max(1.0) as u32;
+    Some(secs.clamp(1, 14_400))
+}
+
+fn extract_audio_from_video_worker(ffmpeg: &Path, video_path: &Path) -> Result<(PathBuf, String, u32), String> {
+    if !video_path.is_file() {
+        return Err("Không tìm thấy tệp video đã chọn.".to_owned());
+    }
+    let cache_dir = kagura_audio_cache_dir();
+    fs::create_dir_all(&cache_dir).map_err(|e| format!("Không tạo được thư mục đệm âm thanh: {e}"))?;
+    let stem = video_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("video");
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let out_wav = cache_dir.join(format!("{}_{ts}.wav", sanitize_stem(stem)));
+
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+        .arg(video_path)
+        .args(["-vn", "-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le"])
+        .arg(&out_wav)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Không thể chạy ffmpeg tách âm thanh: {e}"))?;
+    if !out.status.success() || !out_wav.is_file() {
+        let _ = fs::remove_file(&out_wav);
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(if stderr.is_empty() || stderr.contains("does not contain any stream") {
+            "Video này không có luồng âm thanh hoặc định dạng không hỗ trợ.".to_owned()
+        } else {
+            format!("Lỗi tách âm thanh từ video: {stderr}")
+        });
+    }
+
+    let dur = read_wav_duration_secs(&out_wav)
+        .or_else(|| crate::mixset_player::probe_audio_duration_secs(&out_wav).map(|d| d.ceil().max(1.0) as u32))
+        .unwrap_or(60);
+    let display = format!("{stem} (từ video)");
+    Ok((out_wav, display, dur))
+}
+
+fn ensure_ytdlp_binary(state: &Arc<Mutex<AudioImportState>>) -> Result<PathBuf, String> {
+    if let Some(p) = locate_media_tool("yt-dlp") {
+        return Ok(p);
+    }
+    let bin_dir = kagura_user_bin_dir();
+    fs::create_dir_all(&bin_dir).map_err(|e| format!("Không tạo được thư mục bin: {e}"))?;
+    #[cfg(target_os = "windows")]
+    let bin_name = "yt-dlp.exe";
+    #[cfg(not(target_os = "windows"))]
+    let bin_name = "yt-dlp";
+    let target = bin_dir.join(bin_name);
+    if target.is_file() {
+        return Ok(target);
+    }
+
+    *state.lock() = AudioImportState::Working(
+        "Đang tự tải công cụ yt-dlp (~15 MB) để hỗ trợ YouTube / TikTok / SoundCloud...".to_owned(),
+    );
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let dst_esc = target.to_string_lossy().replace('\'', "''");
+        let ps = format!(
+            "$ErrorActionPreference='Stop'; \
+             $ProgressPreference='SilentlyContinue'; \
+             [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
+             Invoke-WebRequest -Uri 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe' -OutFile '{dst_esc}' -UseBasicParsing -TimeoutSec 120;"
+        );
+        let out = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &ps])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("Không tải được yt-dlp: {e}"))?;
+        if !out.status.success() || !target.is_file() {
+            let _ = fs::remove_file(&target);
+            return Err("Không tải được yt-dlp tự động (kiểm tra mạng hoặc thử lại).".to_owned());
+        }
+        Ok(target)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        #[cfg(target_os = "macos")]
+        let dl_url = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos";
+        #[cfg(not(target_os = "macos"))]
+        let dl_url = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux";
+
+        let st = Command::new("curl")
+            .args(["-fsSL", dl_url, "-o"])
+            .arg(&target)
+            .status()
+            .map_err(|e| format!("Không chạy được curl để tải yt-dlp: {e}"))?;
+        if !st.success() || !target.is_file() {
+            let _ = fs::remove_file(&target);
+            return Err("Không tải được yt-dlp (hãy cài bằng brew install yt-dlp hoặc pip install yt-dlp).".to_owned());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o755));
+        }
+        Ok(target)
+    }
+}
+
+fn download_audio_from_url_worker(
+    ffmpeg_opt: Option<PathBuf>,
+    url: &str,
+    state: &Arc<Mutex<AudioImportState>>,
+) -> Result<(PathBuf, String, u32), String> {
+    let ffmpeg = match ffmpeg_opt {
+        Some(p) if p.is_file() => p,
+        _ => {
+            *state.lock() = AudioImportState::Working(
+                "Đang tự cài FFmpeg để tách âm thanh từ liên kết...".to_owned(),
+            );
+            let dummy = Arc::new(Mutex::new(FfmpegInstallState::Idle));
+            install_ffmpeg_for_user(&dummy)?
+        }
+    };
+    let ytdlp = ensure_ytdlp_binary(state)?;
+
+    *state.lock() = AudioImportState::Working(
+        "Đang tải & tách âm thanh chất lượng cao từ nền tảng (đợi 5-25 giây)...".to_owned(),
+    );
+
+    let cache_dir = kagura_audio_cache_dir();
+    fs::create_dir_all(&cache_dir).map_err(|e| format!("Không tạo được thư mục đệm âm thanh: {e}"))?;
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let out_tmpl = cache_dir.join(format!("kagura_dl_{ts}.%(ext)s"));
+    let expected_wav = cache_dir.join(format!("kagura_dl_{ts}.wav"));
+
+    let mut cmd = Command::new(&ytdlp);
+    cmd.args([
+        "--no-playlist",
+        "--no-warnings",
+        "--no-simulate",
+        "-x",
+        "--audio-format",
+        "wav",
+        "--postprocessor-args",
+        "ffmpeg:-ac 2 -ar 48000",
+        "--print",
+        "after_move:%(title)s",
+    ]);
+    if let Some(ff_dir) = ffmpeg.parent() {
+        cmd.arg("--ffmpeg-location").arg(ff_dir);
+    }
+    cmd.arg("-o")
+        .arg(&out_tmpl)
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Không thể khởi chạy yt-dlp: {e}"))?;
+    if !out.status.success() || !expected_wav.is_file() {
+        let _ = fs::remove_file(&expected_wav);
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        let short_err: String = stderr.lines().last().unwrap_or(&stderr).chars().take(180).collect();
+        return Err(if short_err.is_empty() {
+            "Không tải được nhạc từ liên kết này (liên kết riêng tư hoặc không được hỗ trợ).".to_owned()
+        } else {
+            format!("Không tải được nhạc: {short_err}")
+        });
+    }
+
+    let title = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("Online Track")
+        .chars()
+        .take(64)
+        .collect::<String>();
+    let dur = read_wav_duration_secs(&expected_wav)
+        .or_else(|| crate::mixset_player::probe_audio_duration_secs(&expected_wav).map(|d| d.ceil().max(1.0) as u32))
+        .unwrap_or(60);
+
+    Ok((expected_wav, title, dur))
+}
+
 /// Reveals the exported video file (or opens the export directory) in the OS file manager.
 /// Uses Windows `raw_arg("/select,\"<abs_path>\"")` with `\\?\` stripped so paths with spaces
 /// ALWAYS open the exact target folder; uses `open -R` on macOS and D-Bus `FileManager1.ShowItems`
@@ -2121,5 +2564,73 @@ mod tests {
         assert_eq!(ov.height, 720);
         let opaque_px = ov.rgba.as_chunks::<4>().0.iter().filter(|p| p[3] > 20).count();
         assert!(opaque_px > 500, "expected rendered text pixels, got {opaque_px}");
+    }
+
+    #[test]
+    fn validate_media_url_accepts_https_and_rejects_shell_or_empty() {
+        assert!(validate_media_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ").is_ok());
+        assert!(validate_media_url("https://soundcloud.com/artist/track").is_ok());
+        assert!(validate_media_url("https://www.tiktok.com/@dj/video/123").is_ok());
+        assert!(validate_media_url("").is_err());
+        assert!(validate_media_url("ftp://example.com/a.mp3").is_err());
+        assert!(validate_media_url("https://example.com/a b").is_err());
+    }
+
+    #[test]
+    fn read_wav_duration_secs_reads_exact_duration_from_riff() {
+        let tmp = std::env::temp_dir().join("kagura_test_wav_dur.wav");
+        let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(4);
+        let stop = Arc::new(AtomicBool::new(false));
+        AUDIO_REC_SAMPLE_RATE.store(48_000, Ordering::Relaxed);
+        // 48,000 mono samples @ 48kHz = 1.000s -> 1s
+        tx.send(vec![0.1; 48_000]).unwrap();
+        drop(tx);
+        let _ = run_wav_writer_worker(tmp.clone(), rx, stop);
+        assert_eq!(read_wav_duration_secs(&tmp), Some(1));
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn extract_audio_from_generated_video_produces_valid_wav() {
+        let Some(ffmpeg) = locate_media_tool("ffmpeg") else {
+            return;
+        };
+        let out_dir = std::env::temp_dir().join("kagura_test_vid_audio_extract");
+        let _ = fs::create_dir_all(&out_dir);
+        let mp4_path = out_dir.join("sample_with_tone.mp4");
+        let status = Command::new(&ffmpeg)
+            .args([
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=black:s=320x180:d=1.2",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=1.2",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-c:a",
+                "aac",
+                "-shortest",
+            ])
+            .arg(&mp4_path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "failed to synthesize sample video");
+
+        let (wav_path, title, dur) = extract_audio_from_video_worker(&ffmpeg, &mp4_path)
+            .expect("should extract audio from sample video");
+        assert!(wav_path.is_file());
+        assert!(title.contains("sample_with_tone"));
+        assert!((1..=3).contains(&dur), "unexpected duration: {dur}");
+        let _ = fs::remove_file(&wav_path);
+        let _ = fs::remove_dir_all(&out_dir);
     }
 }
