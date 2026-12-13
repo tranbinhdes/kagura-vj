@@ -5906,6 +5906,7 @@ impl KaguraNativeApp {
                                     tr(lang, "Chọn tệp ffmpeg...", "Browse ffmpeg...")
                                 };
                                 if seg_btn(ui, false, browse_lbl, "") {
+                                    #[allow(unused_mut)]
                                     let mut dlg = rfd::FileDialog::new();
                                     #[cfg(target_os = "windows")]
                                     {
