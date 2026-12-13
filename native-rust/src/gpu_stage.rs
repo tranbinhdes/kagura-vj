@@ -1531,7 +1531,7 @@ struct ExportReadbackRing {
 }
 
 impl ExportReadbackRing {
-    fn create(device: &wgpu::Device, width: u32, height: u32) -> Self {
+    fn create(device: &wgpu::Device, width: u32, height: u32, export_format: wgpu::TextureFormat) -> Self {
         let w = width.clamp(320, 3840);
         let h = height.clamp(180, 2160);
         let unpadded = w * 4;
@@ -1548,7 +1548,7 @@ impl ExportReadbackRing {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
+            format: export_format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
@@ -1609,7 +1609,7 @@ impl ExportReadbackRing {
             if is_ready {
                 {
                     let mapped = slot.buf.slice(..).get_mapped_range();
-                    let mut frame = Vec::with_capacity(row_bytes * h);
+                    let mut frame = tap.acquire_frame_buf(row_bytes * h);
                     if padded == row_bytes {
                         frame.extend_from_slice(&mapped[..row_bytes * h]);
                     } else {
@@ -1661,6 +1661,7 @@ pub struct KaguraGpuState {
     lin_sampler: wgpu::Sampler,
     post_pipeline: wgpu::RenderPipeline,
     blit_pipeline: wgpu::RenderPipeline,
+    export_tex_format: wgpu::TextureFormat,
     export_blit_pipeline: wgpu::RenderPipeline,
     export_ring: Option<ExportReadbackRing>,
     targets: OffscreenTargets,
@@ -1999,6 +2000,12 @@ impl KaguraGpuState {
             cache: None,
         });
 
+        // Match sRGB-ness of `target_format` so hardware sampling + writeback preserves 100% exact gamma/color!
+        let export_tex_format = if target_format.is_srgb() {
+            wgpu::TextureFormat::Rgba8UnormSrgb
+        } else {
+            wgpu::TextureFormat::Rgba8Unorm
+        };
         let export_blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("kagura_export_blit_pipeline"),
             layout: Some(&blit_pl),
@@ -2012,7 +2019,7 @@ impl KaguraGpuState {
                 module: &blit_mod,
                 entry_point: Some("fs_main"),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    format: export_tex_format,
                     blend: Some(wgpu::BlendState::REPLACE),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -2062,6 +2069,7 @@ impl KaguraGpuState {
             lin_sampler,
             post_pipeline,
             blit_pipeline,
+            export_tex_format,
             export_blit_pipeline,
             export_ring: None,
             targets,
@@ -2514,7 +2522,12 @@ impl egui_wgpu::CallbackTrait for StagePaintCallback {
                 .as_ref()
                 .is_none_or(|r| r.width != tap.width || r.height != tap.height);
             if need_new {
-                state.export_ring = Some(ExportReadbackRing::create(device, tap.width, tap.height));
+                state.export_ring = Some(ExportReadbackRing::create(
+                    device,
+                    tap.width,
+                    tap.height,
+                    state.export_tex_format,
+                ));
             }
             if let Some(ring) = &mut state.export_ring {
                 ring.poll_and_harvest(device, tap);

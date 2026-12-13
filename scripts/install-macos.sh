@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# KAGURA VJ v3.3.1 — macOS Native Rust + wgpu (Metal) Installer (Universal Apple Silicon & Intel)
+# KAGURA VJ v3.4.0 — macOS Native Rust + wgpu (Metal) Installer (Universal Apple Silicon & Intel)
 # Zero WebView, Zero Node.js — 100% Pure Rust GPU Engine
 # Created by Trần Bình (© 2026 Trần Bình)
 # Usage:
@@ -21,7 +21,7 @@ for arg in "$@"; do
 done
 
 echo "================================================================"
-echo "  KAGURA VJ v3.3.1 — macOS Native Metal Installer (Universal Apple Silicon / Intel)"
+echo "  KAGURA VJ v3.4.0 — macOS Native Metal Installer (Universal Apple Silicon / Intel)"
 echo "  100% Pure Rust + wgpu · Zero WebView · Created by Trần Bình"
 if [[ "$WITH_LOCAL_AI" -eq 1 ]]; then
   echo "  Edition: FULL LOCAL AI (Ollama + Embedded Neural AI)"
@@ -58,9 +58,9 @@ build_app_bundle() {
   <key>CFBundleIdentifier</key>
   <string>jp.kagura.vj</string>
   <key>CFBundleVersion</key>
-  <string>3.3.1</string>
+  <string>3.4.0</string>
   <key>CFBundleShortVersionString</key>
-  <string>3.3.1</string>
+  <string>3.4.0</string>
   <key>CFBundleExecutable</key>
   <string>kagura-vj-native</string>
   <key>CFBundlePackageType</key>
@@ -89,7 +89,7 @@ elif [[ -f "${REPO_ROOT}/native-rust/Cargo.toml" ]]; then
     echo "[ERROR] Rust toolchain (cargo) not found. Install via: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"
     exit 1
   fi
-  echo "[1/3] Building Pure Rust KAGURA VJ v3.3.1 (Metal / CoreAudio)..."
+  echo "[1/3] Building Pure Rust KAGURA VJ v3.4.0 (Metal / CoreAudio)..."
   (cd "${REPO_ROOT}/native-rust" && cargo build --release)
   build_app_bundle "${REPO_ROOT}/native-rust/target/release/kagura-vj-native"
 else
@@ -101,7 +101,7 @@ fi
 xattr -cr "$APP_DEST" 2>/dev/null || true
 codesign --force --deep --sign - "$APP_DEST" 2>/dev/null || true
 
-# 2. Write clean v3.3.1 default settings in ~/Library/Application Support/jp.kagura.vj
+# 2. Write clean v3.4.0 default settings in ~/Library/Application Support/jp.kagura.vj
 AI_BACKEND="EmbeddedNeural"
 if [[ "$WITH_LOCAL_AI" -eq 1 ]]; then AI_BACKEND="OllamaLocal"; fi
 CFG_DIR="${HOME}/Library/Application Support/jp.kagura.vj"
@@ -143,7 +143,13 @@ else
   echo "[2/3] Embedded Neural AI (0 MB VRAM) is ready 100% offline!"
 fi
 
-echo "[3/3] KAGURA VJ v3.3.1 installed to ${APP_DEST}!"
+# 3b. Ensure FFmpeg is installed via Homebrew for 1080p/2K/4K Rec.709 video export
+if ! command -v ffmpeg >/dev/null 2>&1 && command -v brew >/dev/null 2>&1; then
+  echo "Installing FFmpeg via Homebrew for 1080p/2K/4K video export..."
+  brew install ffmpeg || true
+fi
+
+echo "[3/3] KAGURA VJ v3.4.0 installed to ${APP_DEST}!"
 echo "      Tip 1: Fullscreen Stage on macOS uses Cmd+Ctrl+F (or Cmd+Shift+F / double-click Stage)."
 echo "      Tip 2: For system audio loopback on macOS, install BlackHole 2ch (brew install blackhole-2ch)"
 echo "             and for 4K video export install FFmpeg (brew install ffmpeg)."

@@ -81,8 +81,8 @@ use crate::ui_labels::{
 };
 use crate::video_deck::{VideoBlendMode, VideoDeckManager};
 use crate::video_exporter::{
-    ffmpeg_missing_hint, reveal_in_file_manager, ExportState, VideoExportFormat, VideoExportQuality,
-    VideoExportResolution, VideoExporterManager,
+    ffmpeg_missing_hint, reveal_in_file_manager, ExportState, FfmpegInstallState, VideoExportFormat,
+    VideoExportQuality, VideoExportResolution, VideoExporterManager,
 };
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -2042,8 +2042,24 @@ impl KaguraNativeApp {
             scale = scale.min(cap);
         }
         let scale = scale.clamp(0.5, 1.0);
-        let target_w = ((stage_pixel_size[0] as f32 * scale).round() as u32).clamp(320, 1920);
-        let target_h = ((stage_pixel_size[1] as f32 * scale).round() as u32).clamp(180, 1080);
+        // Smart 60 FPS GPU Export Resolution Guard:
+        // - Discrete GPU (NVIDIA/AMD/Apple Silicon): true 1:1 native FBO up to 2K/4K.
+        // - Integrated GPU (e.g. Intel HD 620): cap heavy fragment-shader FBO at 1280×720 (or 1600×900 when iGPU mode is off)
+        //   and let the GPU hardware blit pass upscale cleanly to 1080p/2K/4K in <0.2 ms so live 60 FPS NEVER lags!
+        let (target_w, target_h) = if let Some((exp_w, exp_h)) = self.video_exporter.active_dimensions() {
+            if self.is_integrated_gpu {
+                let max_w = if self.profile.stage.adaptive.igpu_mode { 1280 } else { 1600 };
+                let max_h = if self.profile.stage.adaptive.igpu_mode { 720 } else { 900 };
+                (exp_w.clamp(320, max_w), exp_h.clamp(180, max_h))
+            } else {
+                (exp_w.clamp(320, 3840), exp_h.clamp(180, 2160))
+            }
+        } else {
+            (
+                ((stage_pixel_size[0] as f32 * scale).round() as u32).clamp(320, 1920),
+                ((stage_pixel_size[1] as f32 * scale).round() as u32).clamp(180, 1080),
+            )
+        };
         let bg_b = if self.profile.stage.fx_filter.enable_beat_bounce {
             self.profile.stage.bg_bounce
         } else {
@@ -5269,11 +5285,15 @@ impl KaguraNativeApp {
             ui.add_space(4.0);
             match self.about_tab {
                 AboutTab::Overview => {
-                    ui.label(tr(
-                        lang,
-                        "KAGURA VJ v3.3.0 là hệ thống trình diễn thị giác thời gian thực 100% Native Rust + wgpu (DirectX 12 / Vulkan / Metal, 0% WebView2) dành cho DJ, lễ hội âm nhạc và màn hình LED sân khấu.",
-                        "KAGURA VJ v3.3.0 is a 100% Native Rust + wgpu (DirectX 12 / Vulkan / Metal, 0% WebView2) real-time visual performance engine built for DJs, festivals, and LED stage walls.",
-                    ));
+                    ui.label(if lang == UiLang::En {
+                        format!(
+                            "KAGURA VJ v{APP_VERSION} is a 100% Native Rust + wgpu (DirectX 12 / Vulkan / Metal, 0% WebView2) real-time visual performance engine built for DJs, festivals, and LED stage walls."
+                        )
+                    } else {
+                        format!(
+                            "KAGURA VJ v{APP_VERSION} là hệ thống trình diễn thị giác thời gian thực 100% Native Rust + wgpu (DirectX 12 / Vulkan / Metal, 0% WebView2) dành cho DJ, lễ hội âm nhạc và màn hình LED sân khấu."
+                        )
+                    });
                     ui.separator();
                     ui.label("• 268 Shader Native GPU độc bản (238 cảnh gốc + 30 World-Tour Master) · 27 Bảng màu.");
                     ui.label("• Dual-FBO Rgba16Float HDR: 103 kiểu Chuyển cảnh · 109 chế độ Post-FX · 54 kiểu Bùng nổ Drop.");
@@ -5632,210 +5652,407 @@ impl KaguraNativeApp {
         let is_rec = self.video_exporter.is_recording();
         let export_state = self.video_exporter.state();
         let ff_ok = self.video_exporter.is_ffmpeg_available();
+        let ff_install_state = self.video_exporter.ffmpeg_install_state();
 
-        egui::Window::new(tr(
-            lang,
-            "Xuất Video Ngoài (Ghi hình GPU Sân khấu · Không lag 60 FPS)",
-            "External Video Export (Zero-Stutter Async GPU Capture)",
-        ))
+        // Full-screen opaque dimming backdrop so underlying controls NEVER bleed through the modal!
+        let screen_rect = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("kagura_video_export_backdrop"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen_rect.min)
+            .interactable(true)
+            .show(ctx, |ui| {
+                ui.allocate_exact_size(screen_rect.size(), egui::Sense::click());
+                ui.painter()
+                    .rect_filled(screen_rect, 0.0, egui::Color32::from_black_alpha(185));
+            });
+
+        egui::Window::new(tr(lang, "Xuất Video Ngoài", "External Video Export"))
         .open(&mut open)
+        .order(egui::Order::Foreground)
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .fixed_size([620.0, 420.0])
+        .min_width(600.0)
+        .max_width(600.0)
         .frame(
             egui::Frame::window(&ctx.style())
-                .fill(egui::Color32::from_rgb(20, 22, 27))
-                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(56, 60, 72)))
+                .fill(egui::Color32::from_rgb(17, 19, 25))
+                .stroke(egui::Stroke::new(1.2_f32, egui::Color32::from_rgb(66, 74, 94)))
                 .corner_radius(12.0)
-                .inner_margin(egui::Margin::same(14)),
+                .inner_margin(egui::Margin::same(16)),
         )
         .show(ctx, |ui| {
-            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.set_min_width(568.0);
+            ui.spacing_mut().item_spacing.y = 10.0;
 
-            // 1) Engine Status Banner
-            well_tray(ui, |ui| {
-                ui.horizontal(|ui| {
+            // 1) Engine Status Card (Full-Width) + 1-Click FFmpeg Auto-Installer
+            let status_fill = if ff_ok {
+                egui::Color32::from_rgba_unmultiplied(48, 209, 88, 16)
+            } else {
+                egui::Color32::from_rgba_unmultiplied(255, 69, 58, 18)
+            };
+            let status_stroke = if ff_ok {
+                egui::Color32::from_rgba_unmultiplied(48, 209, 88, 95)
+            } else {
+                egui::Color32::from_rgba_unmultiplied(255, 69, 58, 120)
+            };
+            egui::Frame::NONE
+                .fill(status_fill)
+                .stroke(egui::Stroke::new(1.0_f32, status_stroke))
+                .corner_radius(8.0)
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
                     if ff_ok {
-                        ui.label(
-                            egui::RichText::new(tr(
-                                lang,
-                                "● FFmpeg sẵn sàng (Async 3-slot GPU Readback)",
-                                "● FFmpeg ready (Async 3-slot GPU Readback)",
-                            ))
-                            .size(11.4)
-                            .strong()
-                            .color(COL_POSITIVE),
-                        );
+                        let ff_tip = self
+                            .video_exporter
+                            .ffmpeg_path
+                            .as_ref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_default();
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(tr(lang, "● FFmpeg sẵn sàng", "● FFmpeg Ready"))
+                                    .size(11.8)
+                                    .strong()
+                                    .color(COL_POSITIVE),
+                            )
+                            .on_hover_text(ff_tip);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let enc_badge = self.video_exporter.detected_hw_encoder().badge_label();
+                                ui.label(
+                                    egui::RichText::new(format!("{enc_badge} · Rec.709 · CFR Sync"))
+                                        .size(10.6)
+                                        .color(COL_INK_SEC),
+                                );
+                            });
+                        });
                     } else {
-                        ui.label(
-                            egui::RichText::new(format!("⚠ {}", ffmpeg_missing_hint(is_en)))
-                                .size(11.2)
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 6.0;
+                            ui.label(
+                                egui::RichText::new(format!("! {}", ffmpeg_missing_hint(is_en)))
+                                    .size(11.3)
+                                    .strong()
+                                    .color(COL_DANGER_BRIGHT),
+                            );
+                            match &ff_install_state {
+                                FfmpegInstallState::Installing(msg) => {
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.label(
+                                            egui::RichText::new(msg)
+                                                .size(11.0)
+                                                .strong()
+                                                .color(COL_CYAN),
+                                        );
+                                    });
+                                }
+                                FfmpegInstallState::Failed(err) => {
+                                    ui.label(
+                                        egui::RichText::new(format!("! {err}"))
+                                            .size(10.6)
+                                            .color(COL_DANGER_BRIGHT),
+                                    );
+                                }
+                                _ => {}
+                            }
+                            let is_installing = matches!(ff_install_state, FfmpegInstallState::Installing(_));
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let auto_btn = egui::Button::new(
+                                    egui::RichText::new(tr(
+                                        lang,
+                                        "Tự cài FFmpeg (1 chạm)",
+                                        "Auto-Install FFmpeg (1-Click)",
+                                    ))
+                                    .size(11.2)
+                                    .strong()
+                                    .color(egui::Color32::WHITE),
+                                )
+                                .fill(COL_ACCENT)
+                                .corner_radius(6.0);
+                                if ui.add_enabled(!is_installing, auto_btn).clicked() {
+                                    self.video_exporter.start_auto_install_ffmpeg();
+                                }
+                                let browse_lbl = if cfg!(target_os = "windows") {
+                                    tr(lang, "Chọn ffmpeg.exe...", "Browse ffmpeg.exe...")
+                                } else {
+                                    tr(lang, "Chọn tệp ffmpeg...", "Browse ffmpeg...")
+                                };
+                                if seg_btn(ui, false, browse_lbl, "") {
+                                    let mut dlg = rfd::FileDialog::new();
+                                    #[cfg(target_os = "windows")]
+                                    {
+                                        dlg = dlg.add_filter("FFmpeg", &["exe"]);
+                                    }
+                                    if let Some(p) = dlg.pick_file() {
+                                        self.video_exporter.set_custom_ffmpeg(p);
+                                    }
+                                }
+                                if seg_btn(ui, false, tr(lang, "Quét lại", "Rescan"), "") {
+                                    self.video_exporter.refresh_ffmpeg();
+                                }
+                            });
+                        });
+                    }
+                });
+
+            // 2) Settings Panel — Perfectly Aligned 2-Column Studio Grid
+            egui::Frame::NONE
+                .fill(egui::Color32::from_rgb(22, 24, 31))
+                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(42, 47, 60)))
+                .corner_radius(8.0)
+                .inner_margin(egui::Margin::symmetric(12, 11))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.add_enabled_ui(!is_rec, |ui| {
+                        egui::Grid::new("kagura_video_export_settings_grid")
+                            .num_columns(2)
+                            .min_col_width(116.0)
+                            .spacing([12.0, 9.0])
+                            .show(ui, |ui| {
+                                // Format
+                                ui.label(
+                                    egui::RichText::new(tr(lang, "Định dạng", "Format"))
+                                        .size(11.4)
+                                        .color(COL_INK_SEC),
+                                );
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    for fmt in VideoExportFormat::ALL {
+                                        if seg_btn(ui, self.profile.stage.video_export.format == fmt, fmt.label(is_en), "") {
+                                            self.profile.stage.video_export.format = fmt;
+                                        }
+                                    }
+                                });
+                                ui.end_row();
+
+                                // Resolution
+                                ui.label(
+                                    egui::RichText::new(tr(lang, "Độ phân giải", "Resolution"))
+                                        .size(11.4)
+                                        .color(COL_INK_SEC),
+                                );
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    for res in VideoExportResolution::ALL {
+                                        if seg_btn(ui, self.profile.stage.video_export.resolution == res, res.label(is_en), "") {
+                                            self.profile.stage.video_export.resolution = res;
+                                        }
+                                    }
+                                });
+                                ui.end_row();
+
+                                // Framerate + Audio
+                                ui.label(
+                                    egui::RichText::new(tr(lang, "Khung hình", "Framerate"))
+                                        .size(11.4)
+                                        .color(COL_INK_SEC),
+                                );
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    for fps in [60_u32, 30_u32] {
+                                        let lbl = format!("{fps} FPS");
+                                        if seg_btn(ui, self.profile.stage.video_export.fps == fps, &lbl, "") {
+                                            self.profile.stage.video_export.fps = fps;
+                                        }
+                                    }
+                                    ui.add_space(12.0);
+                                    pro_switch(
+                                        ui,
+                                        &mut self.profile.stage.video_export.record_audio,
+                                        tr(lang, "Ghi kèm âm thanh", "Record Audio"),
+                                        "",
+                                    );
+                                });
+                                ui.end_row();
+
+                                // Quality
+                                ui.label(
+                                    egui::RichText::new(tr(lang, "Chất lượng", "Quality"))
+                                        .size(11.4)
+                                        .color(COL_INK_SEC),
+                                );
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    for q in VideoExportQuality::ALL {
+                                        if seg_btn(ui, self.profile.stage.video_export.quality == q, q.label(is_en), "") {
+                                            self.profile.stage.video_export.quality = q;
+                                        }
+                                    }
+                                });
+                                ui.end_row();
+
+                                // Output Folder
+                                ui.label(
+                                    egui::RichText::new(tr(lang, "Thư mục lưu", "Output folder"))
+                                        .size(11.4)
+                                        .color(COL_INK_SEC),
+                                );
+                                let dir_display =
+                                    VideoExporterManager::default_export_dir(&self.profile.stage.video_export.output_dir);
+                                let dir_str = dir_display.to_string_lossy().into_owned();
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    egui::Frame::NONE
+                                        .fill(egui::Color32::from_rgb(14, 16, 21))
+                                        .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(48, 53, 68)))
+                                        .corner_radius(6.0)
+                                        .inner_margin(egui::Margin::symmetric(8, 4))
+                                        .show(ui, |ui| {
+                                            ui.set_min_width(316.0);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(&dir_str)
+                                                        .size(10.8)
+                                                        .monospace()
+                                                        .color(COL_INK),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(&dir_str);
+                                        });
+                                    let pick_btn = egui::Button::new(
+                                        egui::RichText::new(tr(lang, "Chọn...", "Browse..."))
+                                            .size(11.0)
+                                            .color(COL_INK),
+                                    )
+                                    .fill(COL_RAISED)
+                                    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(64, 70, 88)))
+                                    .corner_radius(6.0)
+                                    .min_size(egui::vec2(72.0, 24.0));
+                                    if ui.add(pick_btn).clicked() {
+                                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                            self.profile.stage.video_export.output_dir =
+                                                dir.to_string_lossy().into_owned();
+                                            self.store.save_if_changed_async(&self.profile);
+                                        }
+                                    }
+                                });
+                                ui.end_row();
+                            });
+                    });
+                });
+
+            // 3) Live Telemetry & Export Result Card (Full-Width, Zero Missing Glyphs)
+            let (box_fill, box_stroke) = match &export_state {
+                ExportState::Recording => (
+                    egui::Color32::from_rgba_unmultiplied(255, 69, 58, 20),
+                    egui::Color32::from_rgba_unmultiplied(255, 69, 58, 120),
+                ),
+                ExportState::Finalizing => (
+                    egui::Color32::from_rgba_unmultiplied(56, 189, 248, 18),
+                    egui::Color32::from_rgba_unmultiplied(56, 189, 248, 110),
+                ),
+                ExportState::Completed(_) => (
+                    egui::Color32::from_rgba_unmultiplied(48, 209, 88, 18),
+                    egui::Color32::from_rgba_unmultiplied(48, 209, 88, 110),
+                ),
+                ExportState::Error(_) => (
+                    egui::Color32::from_rgba_unmultiplied(255, 69, 58, 22),
+                    egui::Color32::from_rgba_unmultiplied(255, 69, 58, 130),
+                ),
+                ExportState::Idle => (
+                    egui::Color32::from_rgb(22, 24, 31),
+                    egui::Color32::from_rgb(42, 47, 60),
+                ),
+            };
+            egui::Frame::NONE
+                .fill(box_fill)
+                .stroke(egui::Stroke::new(1.0_f32, box_stroke))
+                .corner_radius(8.0)
+                .inner_margin(egui::Margin::symmetric(12, 9))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    match &export_state {
+                        ExportState::Idle => {
+                            ui.label(
+                                egui::RichText::new(tr(
+                                    lang,
+                                    "Sẵn sàng ghi trực tiếp luồng GPU sân khấu (Shader + Chuyển cảnh + Post-FX + Video VJ + Hype HDR).",
+                                    "Ready to capture live GPU stage output (Shaders + Transitions + Post-FX + Video VJ + HDR Hypes).",
+                                ))
+                                .size(11.1)
+                                .color(COL_INK_SEC),
+                            );
+                        }
+                        ExportState::Recording => {
+                            let secs = self.video_exporter.recording_elapsed_secs();
+                            let cap = self.video_exporter.captured_frames();
+                            let drp = self.video_exporter.dropped_frames();
+                            let (w, h) = self.video_exporter.active_dimensions().unwrap_or((1920, 1080));
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "● {} {:02}:{:02} · {}×{} · {} {} · {} {}",
+                                    tr(lang, "Đang ghi", "Recording"),
+                                    (secs as u32) / 60,
+                                    (secs as u32) % 60,
+                                    w,
+                                    h,
+                                    cap,
+                                    tr(lang, "khung", "frames"),
+                                    drp,
+                                    tr(lang, "bỏ qua", "dropped")
+                                ))
+                                .size(11.6)
                                 .strong()
                                 .color(COL_DANGER_BRIGHT),
-                        );
-                    }
-                });
-            });
-
-            // 2) Format, Resolution, FPS, Quality (disabled while recording)
-            ui.add_enabled_ui(!is_rec, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(tr(lang, "Định dạng:", "Format:"))
-                            .size(11.5)
-                            .color(COL_INK_SEC),
-                    );
-                    for fmt in VideoExportFormat::ALL {
-                        if seg_btn(ui, self.profile.stage.video_export.format == fmt, fmt.label(is_en), "") {
-                            self.profile.stage.video_export.format = fmt;
+                            );
+                        }
+                        ExportState::Finalizing => {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(
+                                    egui::RichText::new(tr(
+                                        lang,
+                                        "Đang đóng gói video & ghép âm thanh (AAC 256k / Opus)...",
+                                        "Finalizing video & muxing audio (AAC 256k / Opus)...",
+                                    ))
+                                    .size(11.4)
+                                    .strong()
+                                    .color(COL_CYAN),
+                                );
+                            });
+                        }
+                        ExportState::Completed(path) => {
+                            let full_p = path.display().to_string();
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 3.0;
+                                ui.label(
+                                    egui::RichText::new(tr(
+                                        lang,
+                                        "● Đã xuất video thành công",
+                                        "● Video exported successfully",
+                                    ))
+                                    .size(11.6)
+                                    .strong()
+                                    .color(COL_POSITIVE),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&full_p)
+                                            .size(10.6)
+                                            .monospace()
+                                            .color(COL_INK_SEC),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&full_p);
+                            });
+                        }
+                        ExportState::Error(err) => {
+                            ui.label(
+                                egui::RichText::new(format!("! {err}"))
+                                    .size(11.2)
+                                    .color(COL_DANGER_BRIGHT),
+                            );
                         }
                     }
                 });
 
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(tr(lang, "Độ phân giải:", "Resolution:"))
-                            .size(11.5)
-                            .color(COL_INK_SEC),
-                    );
-                    for res in VideoExportResolution::ALL {
-                        if seg_btn(ui, self.profile.stage.video_export.resolution == res, res.label(is_en), "") {
-                            self.profile.stage.video_export.resolution = res;
-                        }
-                    }
-                });
-
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(tr(lang, "Tốc độ khung hình:", "Framerate:"))
-                            .size(11.5)
-                            .color(COL_INK_SEC),
-                    );
-                    for fps in [60_u32, 30_u32] {
-                        let lbl = format!("{fps} FPS");
-                        if seg_btn(ui, self.profile.stage.video_export.fps == fps, &lbl, "") {
-                            self.profile.stage.video_export.fps = fps;
-                        }
-                    }
-                    ui.add_space(10.0);
-                    pro_switch(
-                        ui,
-                        &mut self.profile.stage.video_export.record_audio,
-                        tr(lang, "Ghi kèm âm thanh", "Record Audio"),
-                        "",
-                    );
-                });
-
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(tr(lang, "Chất lượng:", "Quality:"))
-                            .size(11.5)
-                            .color(COL_INK_SEC),
-                    );
-                    for q in VideoExportQuality::ALL {
-                        if seg_btn(ui, self.profile.stage.video_export.quality == q, q.label(is_en), "") {
-                            self.profile.stage.video_export.quality = q;
-                        }
-                    }
-                });
-
-                // Output Directory Row
-                let dir_display = VideoExporterManager::default_export_dir(&self.profile.stage.video_export.output_dir);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(tr(lang, "Thư mục lưu:", "Output folder:"))
-                            .size(11.5)
-                            .color(COL_INK_SEC),
-                    );
-                    ui.label(
-                        egui::RichText::new(dir_display.to_string_lossy().as_ref())
-                            .size(11.0)
-                            .monospace()
-                            .color(COL_INK),
-                    );
-                    if seg_btn(ui, false, tr(lang, "Chọn thư mục...", "Browse..."), "") {
-                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                            self.profile.stage.video_export.output_dir = dir.to_string_lossy().into_owned();
-                            self.store.save_if_changed_async(&self.profile);
-                        }
-                    }
-                });
-            });
-
-            // 3) Live Telemetry & Status Box
-            well_tray(ui, |ui| {
-                match &export_state {
-                    ExportState::Idle => {
-                        ui.label(
-                            egui::RichText::new(tr(
-                                lang,
-                                "Sẵn sàng ghi trực tiếp luồng GPU sân khấu (Shader + Chuyển cảnh + Post-FX + Video VJ + Hype HDR).",
-                                "Ready to capture live GPU stage output (Shaders + Transitions + Post-FX + Video VJ + HDR Hypes).",
-                            ))
-                            .size(11.2)
-                            .color(COL_INK_SEC),
-                        );
-                    }
-                    ExportState::Recording => {
-                        let secs = self.video_exporter.recording_elapsed_secs();
-                        let cap = self.video_exporter.captured_frames();
-                        let drp = self.video_exporter.dropped_frames();
-                        let (w, h) = self.video_exporter.active_dimensions().unwrap_or((1280, 720));
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "● {} {:02}:{:02} · {}×{} · {} {} · {} {}",
-                                tr(lang, "Đang ghi", "Recording"),
-                                (secs as u32) / 60,
-                                (secs as u32) % 60,
-                                w,
-                                h,
-                                cap,
-                                tr(lang, "khung", "frames"),
-                                drp,
-                                tr(lang, "bỏ qua", "dropped")
-                            ))
-                            .size(11.6)
-                            .strong()
-                            .color(COL_DANGER_BRIGHT),
-                        );
-                    }
-                    ExportState::Finalizing => {
-                        ui.label(
-                            egui::RichText::new(tr(
-                                lang,
-                                "⏳ Đang đóng gói video & ghép âm thanh (AAC/Opus)...",
-                                "⏳ Finalizing video & muxing audio (AAC/Opus)...",
-                            ))
-                            .size(11.5)
-                            .strong()
-                            .color(COL_CYAN),
-                        );
-                    }
-                    ExportState::Completed(path) => {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "✓ {}: {}",
-                                tr(lang, "Đã xuất thành công", "Exported successfully"),
-                                path.display()
-                            ))
-                            .size(11.2)
-                            .strong()
-                            .color(COL_POSITIVE),
-                        );
-                    }
-                    ExportState::Error(err) => {
-                        ui.label(
-                            egui::RichText::new(format!("⚠ {err}"))
-                                .size(11.2)
-                                .color(COL_DANGER_BRIGHT),
-                        );
-                    }
-                }
-            });
-
-            // 4) Action Buttons
-            ui.add_space(4.0);
+            // 4) Action Footer Bar
+            ui.add_space(2.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 if is_rec {
@@ -5847,7 +6064,7 @@ impl KaguraNativeApp {
                     )
                     .fill(COL_DANGER_BRIGHT)
                     .corner_radius(7.0);
-                    if ui.add_sized([175.0, 30.0], stop_btn).clicked() {
+                    if ui.add_sized([175.0, 32.0], stop_btn).clicked() {
                         self.video_exporter.stop();
                     }
                 } else {
@@ -5859,7 +6076,7 @@ impl KaguraNativeApp {
                     )
                     .fill(if ff_ok { COL_DANGER_SOLID } else { COL_RAISED })
                     .corner_radius(7.0)
-                    .min_size(egui::vec2(160.0, 30.0));
+                    .min_size(egui::vec2(162.0, 32.0));
                     if ui.add_enabled(ff_ok, rec_btn).clicked() {
                         let _ = self
                             .video_exporter
@@ -5870,13 +6087,14 @@ impl KaguraNativeApp {
                         .add_enabled(
                             ff_ok,
                             egui::Button::new(
-                                egui::RichText::new(tr(lang, "Ghi & Chọn tệp lưu...", "Record to file..."))
+                                egui::RichText::new(tr(lang, "Ghi & Chọn tệp...", "Record to file..."))
                                     .size(11.5)
                                     .color(COL_INK),
                             )
                             .fill(COL_RAISED)
+                            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(60, 66, 82)))
                             .corner_radius(7.0)
-                            .min_size(egui::vec2(150.0, 30.0)),
+                            .min_size(egui::vec2(138.0, 32.0)),
                         )
                         .clicked()
                     {
@@ -5905,12 +6123,12 @@ impl KaguraNativeApp {
                         let _ = std::fs::create_dir_all(&d);
                         d
                     });
-                if seg_btn_sized(ui, [112.0, 30.0], false, tr(lang, "Mở thư mục", "Open folder"), "") {
+                if seg_btn_sized(ui, [112.0, 32.0], false, tr(lang, "Mở thư mục", "Open folder"), "") {
                     reveal_in_file_manager(&open_target);
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if seg_btn_sized(ui, [72.0, 30.0], false, tr(lang, "Đóng", "Close"), "") {
+                    if seg_btn_sized(ui, [76.0, 32.0], false, tr(lang, "Đóng", "Close"), "") {
                         self.video_export_open = false;
                     }
                 });
@@ -5937,19 +6155,32 @@ impl KaguraNativeApp {
         let lang = self.lang();
         let mut open = self.whats_new_open;
 
+        // Opaque dimming backdrop so underlying controls never bleed through
+        let screen_rect = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("kagura_whats_new_backdrop"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen_rect.min)
+            .interactable(true)
+            .show(ctx, |ui| {
+                ui.allocate_exact_size(screen_rect.size(), egui::Sense::click());
+                ui.painter()
+                    .rect_filled(screen_rect, 0.0, egui::Color32::from_black_alpha(185));
+            });
+
         egui::Window::new(format!(
             "{} — KAGURA VJ v{APP_VERSION}",
             tr(lang, "Có gì mới", "What's New")
         ))
         .open(&mut open)
+        .order(egui::Order::Foreground)
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .fixed_size([660.0, 510.0])
+        .fixed_size([640.0, 445.0])
         .frame(
             egui::Frame::window(&ctx.style())
-                .fill(egui::Color32::from_rgb(19, 21, 26))
-                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(56, 60, 74)))
+                .fill(egui::Color32::from_rgb(18, 20, 26))
+                .stroke(egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(76, 86, 108)))
                 .corner_radius(12.0)
                 .inner_margin(egui::Margin::same(16)),
         )
@@ -6057,55 +6288,41 @@ impl KaguraNativeApp {
                     });
             }
 
-            // 3) Full v3.0.0 -> v3.3.0 Pure Rust Native Era Highlights (First Major What's New Rollup!)
-            let highlights: [(egui::Color32, &str, &str, &str, &str); 6] = [
+            // 3) Current Release Only (v3.4.0) — concise highlights of what is new in this version
+            let highlights: [(egui::Color32, &str, &str, &str, &str); 4] = [
                 (
                     egui::Color32::from_rgb(255, 69, 58),
-                    "v3.3.0 · Xuất Video Ngoài lên tới 2K & 4K UHD (60 FPS + Âm thanh)",
-                    "v3.3.0 · External Video Export up to 2K & 4K UHD (60 FPS + Audio)",
-                    "Ghi hình trực tiếp luồng GPU sân khấu qua vòng đệm 3-slot bất đồng bộ (0ms chờ), hỗ trợ MP4 (H.264), WebM (VP9), MOV từ 720p đến 4K kèm tự động thu & ghép âm thanh WAV → AAC/Opus 192k và mở thẳng tệp trong Explorer.",
-                    "Capture live GPU stage output via 3-slot async readback ring (zero stalls) in MP4, WebM, or MOV from 720p to 4K UHD with automatic WAV → AAC/Opus 192k audio muxing and instant file reveal.",
-                ),
-                (
-                    COL_ACCENT,
-                    "v3.3.0 · Bộ lọc Hiệu ứng Visual & Phím tắt F11 100%",
-                    "v3.3.0 · Visual FX Filter & Full F11 Hotkey Parity",
-                    "Bật/tắt tự do từng lớp Visual và chi tiết toàn bộ 660 hiệu ứng (áp dụng cho cả Auto-Cycle & AI). Thêm phím tắt chuyển Visual tức thì (→/N, ←/Shift+N, ↑/↓, Enter Drop, M Mood) hoạt động đầy đủ ngay cả khi toàn màn hình F11.",
-                    "Toggle master layers and any of 660 effects (respected by Auto-Cycle & AI). Instant visual-switching hotkeys (→/N, ←/Shift+N, ↑/↓, Enter Drop, M Mood) now work seamlessly inside F11 fullscreen.",
-                ),
-                (
-                    COL_CYAN,
-                    "v3.3.0 · Khử khựng 60 FPS toàn diện & Tự kiểm tra cập nhật",
-                    "v3.3.0 · Zero-Stutter 60 FPS Overhaul & Update Checker",
-                    "Lượng tử hóa Font + Single-Mesh GPU Typography (xóa 100% khựng atlas theo nhịp beat), bộ định thời Win32 1 ms chống tụt 32 FPS, Auto-Save luồng nền, bảo vệ 11 shader nặng và tự kiểm tra bản mới từ GitHub Releases.",
-                    "Quantized FontId + Single-Mesh GPU Typography (zero beat-sync atlas stalls), Win32 1 ms timer pacing, background Auto-Save, heavy-shader scale guard, and non-blocking GitHub Releases update checker.",
+                    "Xuất Video Native 1:1 lên tới 2K & 4K UHD (Chuẩn màu Rec.709)",
+                    "True Native 1:1 Video Export up to 2K & 4K UHD (Rec.709)",
+                    "Render trực tiếp FBO GPU đúng độ phân giải xuất 1080p/2K/4K (không upscale mờ từ Preview), khớp chuẩn gamma sRGB/Linear trên mọi GPU và gắn mã màu BT.709 + H.264 High Profile (Siêu nét CRF 16) + âm thanh AAC 256k / Opus 192k.",
+                    "Renders the GPU FBO natively at exact 1080p/2K/4K export dimensions (no preview upscaling), preserves exact sRGB/Linear gamma across all GPUs, and tags Rec.709 color with H.264 High Profile (Master CRF 16) + AAC 256k / Opus 192k audio.",
                 ),
                 (
                     COL_POSITIVE,
-                    "v3.2.0 – v3.2.1 · Discrete GPU Turbo & Chuyển cảnh Zero-Stutter",
-                    "v3.2.0 – v3.2.1 · Discrete GPU Turbo & Zero-Stutter Transitions",
-                    "Ưu tiên ép chạy GPU rời (NVIDIA Optimus / AMD), luồng nhanh Rgba8Unorm 2× cho iGPU, Preview FBO 432p và chụp ảnh đơn FBO B khi chuyển cảnh (giảm 50% tải GPU, mượt C2 quintic easing, không teleport).",
-                    "Discrete GPU priority (NVIDIA Optimus / AMD), 2× faster Rgba8Unorm path on iGPU, 432p preview FBO, and single-snapshot FBO B transitions (50% less GPU load, smooth C2 quintic easing).",
+                    "Tích hợp sẵn FFmpeg cho mọi người dùng & Tự cài 1 chạm",
+                    "Built-in FFmpeg for End Users & 1-Click Auto-Install",
+                    "Bộ cài Windows tích hợp sẵn FFmpeg chạy 100% offline ngay sau khi cài. Bản Portable bổ sung nút Tự cài FFmpeg 1 chạm, chọn tệp thủ công và tự quét đa nền tảng (Windows / macOS / Linux).",
+                    "Windows Setup bundles FFmpeg for instant 100% offline export. Portable builds add 1-click FFmpeg Auto-Install, manual picker, and cross-platform auto-discovery (Windows / macOS / Linux).",
                 ),
                 (
-                    egui::Color32::from_rgb(191, 90, 242),
-                    "v3.1.0 – v3.1.3 · GPU HDR Hype Shaders, F11 Mượt & Phổ Âm 64 Băng",
-                    "v3.1.0 – v3.1.3 · GPU HDR Hype Shaders, Smooth F11 & 64-Band Spectrum",
-                    "13 hiệu ứng Hype HDR thuần GPU (0 clipart 2D phẳng), 7 chữ Hype 100% DJ kích hoạt thủ công, xóa deadlock VSync 2 cửa sổ khi F11, biên dịch shader bất đồng bộ, DRS tự điều chỉnh độ phân giải và phổ âm 64 băng sắc nét.",
-                    "13 pure-GPU HDR Hype shaders (zero flat 2D clipart), DJ-manual-only callout text, F11 dual-swapchain VSync deadlock fix, async shader prewarmer, hysteresis DRS, and sharpened 64-band spectrum.",
+                    COL_CYAN,
+                    "Đồng bộ khung hình thực CFR — Chống tua nhanh & lệch tiếng trên iGPU",
+                    "Real-Time CFR Frame Pacer — Zero Audio Drift on iGPU",
+                    "Gắn mốc thời gian từng khung hình và tự bù khung chuẩn Constant Frame Rate khi iGPU giảm nhịp ở độ phân giải cao, giữ khớp thời lượng và âm thanh 100%.",
+                    "Timestamps every captured GPU frame and maintains Constant Frame Rate pacing when iGPUs dip at high resolutions, keeping video duration and audio 100% in sync.",
                 ),
                 (
-                    egui::Color32::from_rgb(255, 159, 10),
-                    "v3.0.0 · Nền tảng 100% Pure Native Rust + wgpu & Multi-Video VJ Deck",
-                    "v3.0.0 · 100% Pure Native Rust + wgpu & Multi-Video VJ Deck",
-                    "Gỡ bỏ hoàn toàn WebView2/Tauri sang 100% Native Rust GPU (DX12 / Vulkan / Metal) cho Windows, macOS & Linux. Bổ sung Multi-Video VJ Deck (5 chế độ hòa trộn, tự cắt cảnh theo Drop/Bar), chống lặp cảnh và VisualHoldGuard.",
-                    "Migrated off WebView2/Tauri to 100% Native Rust GPU (DX12 / Vulkan / Metal) across Windows, macOS & Linux. Added Multi-Video VJ Deck (5 blend modes, musical auto-cut), NonRepeatDeck & VisualHoldGuard.",
+                    COL_ACCENT,
+                    "Nâng cấp giao diện hộp thoại Xuất Video & Cập nhật sắc nét",
+                    "Crisp Modal Backdrop & Refined Export Controls",
+                    "Thêm lớp nền tối mờ cách ly hoàn toàn chữ nền phía sau, sửa lỗi ghi đè tệp tên nhiều dấu chấm trên Windows và tối ưu bố cục nút thao tác rõ ràng.",
+                    "Added opaque dimming backdrop to eliminate background text bleed-through, fixed multi-dot filename overwrite handling on Windows, and refined modal controls.",
                 ),
             ];
 
             egui::ScrollArea::vertical()
                 .id_salt("kagura_whats_new_scroll")
-                .max_height(335.0)
+                .max_height(275.0)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 8.0;

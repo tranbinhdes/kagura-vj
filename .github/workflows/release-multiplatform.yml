@@ -10,7 +10,7 @@ permissions:
   contents: write
 
 env:
-  FALLBACK_VERSION: "3.3.1"
+  FALLBACK_VERSION: "3.4.0"
 
 jobs:
   build-windows:
@@ -25,6 +25,12 @@ jobs:
         run: |
           cargo clippy --all-targets -- -D warnings
           cargo test -- --skip test_compile_all_268_pipelines
+      - name: Ensure FFmpeg is available to bundle in Windows Setup
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg -y --no-progress
+          }
       - name: Build Windows Release Binary & Installers
         shell: pwsh
         run: |

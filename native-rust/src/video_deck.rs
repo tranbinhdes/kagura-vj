@@ -749,10 +749,26 @@ pub fn locate_media_tool(name: &str) -> Option<PathBuf> {
     // 1. Portable folder right next to kagura-vj-native executable
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            for rel in [dir.join(&bin_name), dir.join("bin").join(&bin_name), dir.join("ffmpeg").join(&bin_name)] {
+            for rel in [
+                dir.join(&bin_name),
+                dir.join("bin").join(&bin_name),
+                dir.join("ffmpeg").join(&bin_name),
+                dir.join("ffmpeg").join("bin").join(&bin_name),
+            ] {
                 if rel.is_file() {
                     return Some(rel);
                 }
+            }
+        }
+    }
+
+    // 1b. KAGURA VJ per-user data/bin folder (where 1-click auto-installer saves ffmpeg.exe)
+    #[cfg(target_os = "windows")]
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let base = PathBuf::from(&local).join("KAGURA-VJ-Native");
+        for rel in [base.join("bin").join(&bin_name), base.join(&bin_name)] {
+            if rel.is_file() {
+                return Some(rel);
             }
         }
     }
@@ -771,13 +787,35 @@ pub fn locate_media_tool(name: &str) -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
         let mut extras = vec![
-            PathBuf::from(r"D:\AI-Rust-Hub\tools\ffmpeg\bin").join(&bin_name),
             PathBuf::from(r"C:\ffmpeg\bin").join(&bin_name),
+            PathBuf::from(r"C:\Program Files\ffmpeg\bin").join(&bin_name),
             PathBuf::from(r"C:\ProgramData\chocolatey\bin").join(&bin_name),
         ];
-        if let Ok(local) = std::env::var("LOCALAPPDATA") {
-            extras.push(PathBuf::from(local).join("Microsoft").join("WinGet").join("Links").join(&bin_name));
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            extras.push(PathBuf::from(profile).join("scoop").join("shims").join(&bin_name));
         }
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let local_pb = PathBuf::from(&local);
+            extras.push(local_pb.join("Microsoft").join("WinGet").join("Links").join(&bin_name));
+            // Also scan WinGet Packages directory in case WinGet just installed FFmpeg before PATH refreshed
+            let wg_pkgs = local_pb.join("Microsoft").join("WinGet").join("Packages");
+            if let Ok(entries) = std::fs::read_dir(&wg_pkgs) {
+                for ent in entries.flatten() {
+                    let fname = ent.file_name().to_string_lossy().to_lowercase();
+                    if fname.contains("ffmpeg") {
+                        if let Ok(sub_entries) = std::fs::read_dir(ent.path()) {
+                            for sub in sub_entries.flatten() {
+                                let bin_cand = sub.path().join("bin").join(&bin_name);
+                                if bin_cand.is_file() {
+                                    return Some(bin_cand);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        extras.push(PathBuf::from(r"D:\AI-Rust-Hub\tools\ffmpeg\bin").join(&bin_name));
         for cand in extras {
             if cand.is_file() {
                 return Some(cand);

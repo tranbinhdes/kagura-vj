@@ -12,7 +12,8 @@
 param(
     [string]$ProjectRoot = '',
     [string]$ReleaseBin = '',
-    [string]$Version = '3.3.1'
+    [string]$Version = '3.4.0',
+    [string]$FfmpegBin = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -40,6 +41,27 @@ $IconPath      = Join-Path $ProjectRoot 'native-rust\assets\kagura-icon.ico'
 $WizardCs      = Join-Path $ProjectRoot 'native-rust\installer\KaguraNativeSetupWizard.cs'
 $UninstallerCs = Join-Path $ProjectRoot 'native-rust\installer\KaguraNativeUninstaller.cs'
 $CscExe        = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+
+# Locate ffmpeg.exe to bundle directly inside the Windows Setup installers so end users can export 1080p/2K/4K video offline!
+if ([string]::IsNullOrWhiteSpace($FfmpegBin)) {
+    $ffCandidates = @(
+        'D:\AI-Rust-Hub\tools\ffmpeg\bin\ffmpeg.exe',
+        (Join-Path $ProjectRoot 'ffmpeg.exe'),
+        (Join-Path $ProjectRoot 'bin\ffmpeg.exe'),
+        'C:\ffmpeg\bin\ffmpeg.exe'
+    )
+    $cmdFf = Get-Command ffmpeg -ErrorAction SilentlyContinue
+    if ($cmdFf -and $cmdFf.Source) { $ffCandidates += $cmdFf.Source }
+    foreach ($fc in $ffCandidates) {
+        if (Test-Path $fc) { $FfmpegBin = $fc; break }
+    }
+}
+if ([string]::IsNullOrWhiteSpace($FfmpegBin) -or -not (Test-Path $FfmpegBin)) {
+    Write-Warning "ffmpeg.exe not found — installers will rely on 1-click Auto-Install FFmpeg inside the app."
+} else {
+    $ffMb = [math]::Round((Get-Item $FfmpegBin).Length / 1MB, 2)
+    Write-Host "BUNDLING FFMPEG FOR END USERS: $FfmpegBin ($ffMb MB)" -ForegroundColor Yellow
+}
 
 Stop-Process -Name 'kagura-vj-native' -Force -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 700
@@ -107,6 +129,9 @@ function Build-NativeWinSetup {
 
     Copy-Item -Path $ReleaseBin -Destination (Join-Path $payDir 'kagura-vj-native.exe') -Force
     Copy-Item -Path $UninstExe -Destination (Join-Path $payDir 'Uninstall-KAGURA-VJ-Native.exe') -Force
+    if (-not [string]::IsNullOrWhiteSpace($FfmpegBin) -and (Test-Path $FfmpegBin)) {
+        Copy-Item -Path $FfmpegBin -Destination (Join-Path $payDir 'ffmpeg.exe') -Force
+    }
     [System.IO.File]::WriteAllText((Join-Path $payDir 'kagura-settings.default.json'), $SettingsJson, [System.Text.UTF8Encoding]::new($false))
 
     if (Test-Path $payZip) { Remove-Item -Force $payZip }

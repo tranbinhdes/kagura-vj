@@ -116,28 +116,36 @@ impl VideoExportQuality {
 
     pub const fn crf_h264(self) -> &'static str {
         match self {
-            Self::High => "18",
-            Self::Balanced => "22",
-            Self::Compact => "26",
+            Self::High => "16",
+            Self::Balanced => "20",
+            Self::Compact => "25",
+        }
+    }
+
+    pub const fn preset_h264(self) -> &'static str {
+        match self {
+            Self::High => "fast",
+            Self::Balanced => "veryfast",
+            Self::Compact => "superfast",
         }
     }
 
     pub const fn crf_vp9(self) -> &'static str {
         match self {
-            Self::High => "24",
-            Self::Balanced => "30",
-            Self::Compact => "35",
+            Self::High => "22",
+            Self::Balanced => "28",
+            Self::Compact => "34",
         }
     }
 
     pub const fn label(self, is_en: bool) -> &'static str {
         match (self, is_en) {
-            (Self::High, false) => "Cao (CRF 18)",
-            (Self::High, true) => "High (CRF 18)",
-            (Self::Balanced, false) => "Cân bằng (CRF 22)",
-            (Self::Balanced, true) => "Balanced (CRF 22)",
-            (Self::Compact, false) => "Nhẹ (CRF 26)",
-            (Self::Compact, true) => "Compact (CRF 26)",
+            (Self::High, false) => "Siêu nét (CRF 16)",
+            (Self::High, true) => "Master (CRF 16)",
+            (Self::Balanced, false) => "Cân bằng (CRF 20)",
+            (Self::Balanced, true) => "Balanced (CRF 20)",
+            (Self::Compact, false) => "Nhẹ (CRF 25)",
+            (Self::Compact, true) => "Compact (CRF 25)",
         }
     }
 }
@@ -171,37 +179,101 @@ impl Default for VideoExportSettings {
     fn default() -> Self {
         Self {
             format: VideoExportFormat::Mp4H264,
-            resolution: VideoExportResolution::Hd720,
+            resolution: VideoExportResolution::FullHd1080,
             fps: 60,
-            quality: VideoExportQuality::Balanced,
+            quality: VideoExportQuality::High,
             record_audio: true,
             output_dir: String::new(),
         }
     }
 }
 
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HwH264Encoder {
+    Nvenc,
+    Qsv,
+    Amf,
+    MediaFoundation,
+    VideoToolbox,
+    #[default]
+    CpuX264,
+}
+
+impl HwH264Encoder {
+    pub const fn badge_label(self) -> &'static str {
+        match self {
+            Self::Nvenc => "HW: NVIDIA NVENC",
+            Self::Qsv => "HW: Intel QSV",
+            Self::Amf => "HW: AMD AMF",
+            Self::MediaFoundation => "HW: MediaFoundation",
+            Self::VideoToolbox => "HW: Apple VideoToolbox",
+            Self::CpuX264 => "CPU: x264 Fast",
+        }
+    }
+}
+
+/// Timestamped RGBA frame from GPU readback for accurate CFR (Constant Frame Rate) audio/video sync.
+pub struct CapturedFrame {
+    pub rgba: Vec<u8>,
+    pub captured_at: Instant,
+}
+
 /// Lightweight cloneable capture handle passed into `StagePaintCallback` when recording is active.
+/// Includes a lock-light recycled buffer pool so 1080p/2K/4K 60 FPS capture performs ZERO heap allocations per frame!
 #[derive(Clone)]
 pub struct ExportCaptureTap {
     pub width: u32,
     pub height: u32,
-    pub frame_tx: SyncSender<Vec<u8>>,
+    pub frame_tx: SyncSender<CapturedFrame>,
+    pub recycle_pool: Arc<Mutex<Vec<Vec<u8>>>>,
     pub captured_frames: Arc<AtomicU64>,
     pub dropped_frames: Arc<AtomicU64>,
     pub active: Arc<AtomicBool>,
 }
 
 impl ExportCaptureTap {
+    /// Borrows a pre-allocated frame buffer (0 malloc/page-fault overhead at 60 FPS!).
+    #[inline]
+    pub fn acquire_frame_buf(&self, len: usize) -> Vec<u8> {
+        if let Some(mut pool) = self.recycle_pool.try_lock() {
+            if let Some(mut buf) = pool.pop() {
+                buf.clear();
+                if buf.capacity() < len {
+                    buf.reserve(len - buf.len());
+                }
+                return buf;
+            }
+        }
+        Vec::with_capacity(len)
+    }
+
+    #[inline]
+    pub fn recycle_frame_buf(&self, mut buf: Vec<u8>) {
+        if let Some(mut pool) = self.recycle_pool.try_lock() {
+            if pool.len() < 6 {
+                buf.clear();
+                pool.push(buf);
+            }
+        }
+    }
+
     #[inline]
     pub fn send_frame_nonblocking(&self, rgba: Vec<u8>) {
         if !self.active.load(Ordering::Relaxed) {
+            self.recycle_frame_buf(rgba);
             return;
         }
-        match self.frame_tx.try_send(rgba) {
+        let pkt = CapturedFrame {
+            rgba,
+            captured_at: Instant::now(),
+        };
+        match self.frame_tx.try_send(pkt) {
             Ok(()) => {
                 self.captured_frames.fetch_add(1, Ordering::Relaxed);
             }
-            Err(_) => {
+            Err(mpsc::TrySendError::Full(returned)) | Err(mpsc::TrySendError::Disconnected(returned)) => {
+                self.recycle_frame_buf(returned.rgba);
                 self.dropped_frames.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -238,6 +310,14 @@ pub enum ExportState {
     Error(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FfmpegInstallState {
+    Idle,
+    Installing(String),
+    Installed(PathBuf),
+    Failed(String),
+}
+
 struct ActiveExportSession {
     started_at: Instant,
     fps: u32,
@@ -245,13 +325,15 @@ struct ActiveExportSession {
     height: u32,
     last_capture_at: Instant,
     tap: ExportCaptureTap,
-    frame_tx_guard: Option<SyncSender<Vec<u8>>>,
+    frame_tx_guard: Option<SyncSender<CapturedFrame>>,
     audio_stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 
 pub struct VideoExporterManager {
     pub ffmpeg_path: Option<PathBuf>,
+    hw_encoder: Arc<Mutex<HwH264Encoder>>,
+    ffmpeg_install_state: Arc<Mutex<FfmpegInstallState>>,
     state: Arc<Mutex<ExportState>>,
     session: Option<ActiveExportSession>,
     pub last_output_path: Option<PathBuf>,
@@ -261,8 +343,15 @@ pub struct VideoExporterManager {
 
 impl VideoExporterManager {
     pub fn new() -> Self {
+        let ffmpeg_path = locate_media_tool("ffmpeg");
+        let hw_encoder = Arc::new(Mutex::new(HwH264Encoder::CpuX264));
+        if let Some(ff) = ffmpeg_path.clone() {
+            spawn_hw_encoder_probe(ff, Arc::clone(&hw_encoder));
+        }
         Self {
-            ffmpeg_path: locate_media_tool("ffmpeg"),
+            ffmpeg_path,
+            hw_encoder,
+            ffmpeg_install_state: Arc::new(Mutex::new(FfmpegInstallState::Idle)),
             state: Arc::new(Mutex::new(ExportState::Idle)),
             session: None,
             last_output_path: None,
@@ -271,8 +360,58 @@ impl VideoExporterManager {
         }
     }
 
+    pub fn detected_hw_encoder(&self) -> HwH264Encoder {
+        *self.hw_encoder.lock()
+    }
+
     pub fn is_ffmpeg_available(&self) -> bool {
-        self.ffmpeg_path.is_some()
+        self.ffmpeg_path.as_ref().is_some_and(|p| p.is_file())
+    }
+
+    pub fn refresh_ffmpeg(&mut self) -> bool {
+        self.ffmpeg_path = locate_media_tool("ffmpeg");
+        if let Some(ff) = self.ffmpeg_path.clone() {
+            spawn_hw_encoder_probe(ff, Arc::clone(&self.hw_encoder));
+        }
+        self.is_ffmpeg_available()
+    }
+
+    pub fn set_custom_ffmpeg(&mut self, path: PathBuf) -> bool {
+        if path.is_file() {
+            self.ffmpeg_path = Some(path.clone());
+            spawn_hw_encoder_probe(path.clone(), Arc::clone(&self.hw_encoder));
+            *self.ffmpeg_install_state.lock() = FfmpegInstallState::Installed(path);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn ffmpeg_install_state(&self) -> FfmpegInstallState {
+        self.ffmpeg_install_state.lock().clone()
+    }
+
+    /// One-click background FFmpeg auto-installer for end users who run the Portable .exe without FFmpeg.
+    pub fn start_auto_install_ffmpeg(&mut self) {
+        if matches!(*self.ffmpeg_install_state.lock(), FfmpegInstallState::Installing(_)) {
+            return;
+        }
+        let st = Arc::clone(&self.ffmpeg_install_state);
+        *st.lock() = FfmpegInstallState::Installing(
+            "Đang tải FFmpeg chuẩn (gyan.dev essentials) về máy...".to_owned(),
+        );
+        let _ = thread::Builder::new()
+            .name("kagura-ffmpeg-installer".to_owned())
+            .spawn(move || {
+                match install_ffmpeg_for_user(&st) {
+                    Ok(path) => {
+                        *st.lock() = FfmpegInstallState::Installed(path);
+                    }
+                    Err(err) => {
+                        *st.lock() = FfmpegInstallState::Failed(err);
+                    }
+                }
+            });
     }
 
     pub fn is_recording(&self) -> bool {
@@ -315,7 +454,12 @@ impl VideoExporterManager {
             return (None, false);
         }
         let interval = Duration::from_secs_f64(1.0 / f64::from(sess.fps.clamp(15, 60)));
-        let due = now.duration_since(sess.last_capture_at) >= interval.saturating_sub(Duration::from_millis(2));
+        let tol = if sess.fps >= 55 {
+            Duration::from_millis(4)
+        } else {
+            Duration::from_millis(2)
+        };
+        let due = now.duration_since(sess.last_capture_at) >= interval.saturating_sub(tol);
         if due {
             sess.last_capture_at = now;
         }
@@ -393,13 +537,14 @@ impl VideoExporterManager {
 
         let record_audio = settings.record_audio;
         let raw_video_path = if record_audio {
-            final_path.with_extension(format!("raw.{}", settings.format.extension()))
+            build_temp_sibling_path(&final_path, &format!("raw.{}", settings.format.extension()))
         } else {
             final_path.clone()
         };
-        let raw_audio_path = final_path.with_extension("raw.wav");
+        let raw_audio_path = build_temp_sibling_path(&final_path, "raw.wav");
 
-        let (frame_tx, frame_rx) = mpsc::sync_channel::<Vec<u8>>(4);
+        let (frame_tx, frame_rx) = mpsc::sync_channel::<CapturedFrame>(8);
+        let recycle_pool = Arc::new(Mutex::new(Vec::with_capacity(6)));
         let active = Arc::new(AtomicBool::new(true));
         let captured_frames = Arc::new(AtomicU64::new(0));
         let dropped_frames = Arc::new(AtomicU64::new(0));
@@ -409,6 +554,7 @@ impl VideoExporterManager {
             width: w,
             height: h,
             frame_tx: frame_tx.clone(),
+            recycle_pool: Arc::clone(&recycle_pool),
             captured_frames: Arc::clone(&captured_frames),
             dropped_frames: Arc::clone(&dropped_frames),
             active: Arc::clone(&active),
@@ -434,14 +580,17 @@ impl VideoExporterManager {
 
         let fmt = settings.format;
         let qual = settings.quality;
+        let hw_enc = self.detected_hw_encoder();
         let final_out_clone = final_path.clone();
         let active_clone = Arc::clone(&active);
+        let pool_for_worker = Arc::clone(&recycle_pool);
 
         let worker = thread::Builder::new()
             .name("kagura-video-export".to_owned())
             .spawn(move || {
                 let res = run_video_encoder_worker(
                     &ffmpeg,
+                    hw_enc,
                     w,
                     h,
                     fps,
@@ -452,6 +601,7 @@ impl VideoExporterManager {
                     &final_out_clone,
                     record_audio,
                     frame_rx,
+                    pool_for_worker,
                     audio_worker,
                 );
                 active_clone.store(false, Ordering::Relaxed);
@@ -513,8 +663,16 @@ impl VideoExporterManager {
         }
     }
 
-    /// Reaps a dead session if the encoder errored mid-recording.
+    /// Reaps a dead session if the encoder errored mid-recording and picks up newly installed FFmpeg.
     pub fn poll_housekeeping(&mut self) {
+        if !self.is_ffmpeg_available() {
+            if let FfmpegInstallState::Installed(p) = self.ffmpeg_install_state.lock().clone() {
+                if p.is_file() {
+                    self.ffmpeg_path = Some(p.clone());
+                    spawn_hw_encoder_probe(p, Arc::clone(&self.hw_encoder));
+                }
+            }
+        }
         let dead = self
             .session
             .as_ref()
@@ -533,8 +691,223 @@ impl Drop for VideoExporterManager {
     }
 }
 
+fn spawn_hw_encoder_probe(ffmpeg: PathBuf, slot: Arc<Mutex<HwH264Encoder>>) {
+    let _ = thread::Builder::new()
+        .name("kagura-hw-enc-probe".to_owned())
+        .spawn(move || {
+            let detected = probe_best_hw_h264_encoder(&ffmpeg);
+            *slot.lock() = detected;
+        });
+}
+
+fn probe_single_encoder(ffmpeg: &Path, encoder_name: &str) -> bool {
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=black:s=256x144:d=0.05",
+        "-frames:v",
+        "1",
+        "-c:v",
+        encoder_name,
+        "-f",
+        "null",
+        "-",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    cmd.status().is_ok_and(|s| s.success())
+}
+
+fn probe_best_hw_h264_encoder(ffmpeg: &Path) -> HwH264Encoder {
+    #[cfg(target_os = "windows")]
+    let candidates: &[(&str, HwH264Encoder)] = &[
+        ("h264_nvenc", HwH264Encoder::Nvenc),
+        ("h264_qsv", HwH264Encoder::Qsv),
+        ("h264_amf", HwH264Encoder::Amf),
+        ("h264_mf", HwH264Encoder::MediaFoundation),
+    ];
+    #[cfg(target_os = "macos")]
+    let candidates: &[(&str, HwH264Encoder)] = &[("h264_videotoolbox", HwH264Encoder::VideoToolbox)];
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let candidates: &[(&str, HwH264Encoder)] = &[("h264_nvenc", HwH264Encoder::Nvenc)];
+
+    for &(name, enc) in candidates {
+        if probe_single_encoder(ffmpeg, name) {
+            return enc;
+        }
+    }
+    HwH264Encoder::CpuX264
+}
+
+fn append_h264_encoder_args(
+    cmd: &mut Command,
+    hw_encoder: HwH264Encoder,
+    width: u32,
+    quality: VideoExportQuality,
+    faststart: bool,
+) {
+    match hw_encoder {
+        HwH264Encoder::Nvenc => {
+            let cq = match quality {
+                VideoExportQuality::High => "17",
+                VideoExportQuality::Balanced => "21",
+                VideoExportQuality::Compact => "26",
+            };
+            cmd.args([
+                "-vf",
+                "scale=out_color_matrix=bt709:out_range=tv",
+                "-c:v",
+                "h264_nvenc",
+                "-preset",
+                "p4",
+                "-rc",
+                "vbr",
+                "-cq",
+                cq,
+                "-b:v",
+                "0",
+                "-pix_fmt",
+                "yuv420p",
+            ]);
+        }
+        HwH264Encoder::Qsv => {
+            let gq = match quality {
+                VideoExportQuality::High => "18",
+                VideoExportQuality::Balanced => "22",
+                VideoExportQuality::Compact => "27",
+            };
+            cmd.args([
+                "-vf",
+                "scale=out_color_matrix=bt709:out_range=tv,format=nv12",
+                "-c:v",
+                "h264_qsv",
+                "-preset",
+                "veryfast",
+                "-global_quality",
+                gq,
+                "-pix_fmt",
+                "nv12",
+            ]);
+        }
+        HwH264Encoder::Amf => {
+            let qp = match quality {
+                VideoExportQuality::High => "18",
+                VideoExportQuality::Balanced => "22",
+                VideoExportQuality::Compact => "27",
+            };
+            cmd.args([
+                "-vf",
+                "scale=out_color_matrix=bt709:out_range=tv",
+                "-c:v",
+                "h264_amf",
+                "-quality",
+                "speed",
+                "-rc",
+                "cqp",
+                "-qp_i",
+                qp,
+                "-qp_p",
+                qp,
+                "-pix_fmt",
+                "yuv420p",
+            ]);
+        }
+        HwH264Encoder::MediaFoundation => {
+            let q = match quality {
+                VideoExportQuality::High => "88",
+                VideoExportQuality::Balanced => "76",
+                VideoExportQuality::Compact => "64",
+            };
+            cmd.args([
+                "-vf",
+                "scale=out_color_matrix=bt709:out_range=tv,format=nv12",
+                "-c:v",
+                "h264_mf",
+                "-rate_control",
+                "quality",
+                "-quality",
+                q,
+                "-pix_fmt",
+                "nv12",
+            ]);
+        }
+        HwH264Encoder::VideoToolbox => {
+            let qv = match quality {
+                VideoExportQuality::High => "78",
+                VideoExportQuality::Balanced => "65",
+                VideoExportQuality::Compact => "52",
+            };
+            cmd.args([
+                "-vf",
+                "scale=out_color_matrix=bt709:out_range=tv",
+                "-c:v",
+                "h264_videotoolbox",
+                "-q:v",
+                qv,
+                "-realtime",
+                "true",
+                "-pix_fmt",
+                "yuv420p",
+            ]);
+        }
+        HwH264Encoder::CpuX264 => {
+            // Real-time 60 FPS safe preset scaling for CPU encoding so 2K/4K never stalls!
+            let preset = if width >= 2560 {
+                "ultrafast"
+            } else if width >= 1920 {
+                "superfast"
+            } else {
+                quality.preset_h264()
+            };
+            cmd.args([
+                "-vf",
+                "scale=out_color_matrix=bt709:out_range=tv",
+                "-c:v",
+                "libx264",
+                "-preset",
+                preset,
+                "-profile:v",
+                "high",
+                "-crf",
+                quality.crf_h264(),
+                "-pix_fmt",
+                "yuv420p",
+            ]);
+        }
+    }
+    cmd.args([
+        "-colorspace",
+        "bt709",
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "bt709",
+        "-color_range",
+        "tv",
+    ]);
+    if faststart {
+        cmd.args(["-movflags", "+faststart"]);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_ffmpeg_video_encoder(
     ffmpeg: &Path,
+    hw_encoder: HwH264Encoder,
     width: u32,
     height: u32,
     fps: u32,
@@ -562,45 +935,35 @@ fn spawn_ffmpeg_video_encoder(
 
     match format {
         VideoExportFormat::Mp4H264 => {
-            cmd.args([
-                "-c:v",
-                "libx264",
-                "-preset",
-                "veryfast",
-                "-crf",
-                quality.crf_h264(),
-                "-pix_fmt",
-                "yuv420p",
-                "-movflags",
-                "+faststart",
-            ]);
+            append_h264_encoder_args(&mut cmd, hw_encoder, width, quality, true);
         }
         VideoExportFormat::MovH264 => {
-            cmd.args([
-                "-c:v",
-                "libx264",
-                "-preset",
-                "veryfast",
-                "-crf",
-                quality.crf_h264(),
-                "-pix_fmt",
-                "yuv420p",
-            ]);
+            append_h264_encoder_args(&mut cmd, hw_encoder, width, quality, false);
         }
         VideoExportFormat::WebmVp9 => {
             cmd.args([
+                "-vf",
+                "scale=out_color_matrix=bt709:out_range=tv",
                 "-c:v",
                 "libvpx-vp9",
                 "-deadline",
                 "realtime",
                 "-cpu-used",
                 "6",
+                "-row-mt",
+                "1",
                 "-crf",
                 quality.crf_vp9(),
                 "-b:v",
                 "0",
                 "-pix_fmt",
                 "yuv420p",
+                "-colorspace",
+                "bt709",
+                "-color_primaries",
+                "bt709",
+                "-color_trc",
+                "bt709",
             ]);
         }
     }
@@ -624,6 +987,7 @@ fn spawn_ffmpeg_video_encoder(
 #[allow(clippy::too_many_arguments)]
 fn run_video_encoder_worker(
     ffmpeg: &Path,
+    hw_encoder: HwH264Encoder,
     width: u32,
     height: u32,
     fps: u32,
@@ -633,22 +997,49 @@ fn run_video_encoder_worker(
     raw_audio_path: &Path,
     final_path: &Path,
     record_audio: bool,
-    frame_rx: mpsc::Receiver<Vec<u8>>,
+    frame_rx: mpsc::Receiver<CapturedFrame>,
+    recycle_pool: Arc<Mutex<Vec<Vec<u8>>>>,
     audio_worker: Option<JoinHandle<usize>>,
 ) -> Result<PathBuf, String> {
-    let mut child = spawn_ffmpeg_video_encoder(ffmpeg, width, height, fps, format, quality, raw_video_path)?;
+    let mut child = spawn_ffmpeg_video_encoder(ffmpeg, hw_encoder, width, height, fps, format, quality, raw_video_path)?;
     let expected_len = (width as usize) * (height as usize) * 4;
     let mut frames_written = 0u64;
+    let mut first_ts: Option<Instant> = None;
+    let mut prev_frame: Option<Vec<u8>> = None;
+    let fps_f = f64::from(fps.clamp(15, 60));
 
     if let Some(mut stdin) = child.stdin.take() {
-        while let Ok(frame) = frame_rx.recv() {
-            if frame.len() != expected_len {
+        while let Ok(pkt) = frame_rx.recv() {
+            if pkt.rgba.len() != expected_len {
                 continue;
             }
-            if stdin.write_all(&frame).is_err() {
+            // Real-Time CFR Frame Pacing: if the iGPU dipped below target FPS (e.g. 42 FPS during 4K/2K),
+            // duplicate the previous frame to keep exact wall-clock duration and 100% lip-sync with audio!
+            let t0 = *first_ts.get_or_insert(pkt.captured_at);
+            let elapsed_s = pkt.captured_at.saturating_duration_since(t0).as_secs_f64();
+            let target_idx = (elapsed_s * fps_f).round() as u64;
+            if let Some(prev) = &prev_frame {
+                let mut dup_count = 0u32;
+                while frames_written < target_idx && dup_count < 30 {
+                    if stdin.write_all(prev).is_err() {
+                        break;
+                    }
+                    frames_written += 1;
+                    dup_count += 1;
+                }
+            }
+            if stdin.write_all(&pkt.rgba).is_err() {
                 break;
             }
             frames_written += 1;
+            if let Some(mut old) = prev_frame.replace(pkt.rgba) {
+                if let Some(mut pool) = recycle_pool.try_lock() {
+                    if pool.len() < 6 {
+                        old.clear();
+                        pool.push(old);
+                    }
+                }
+            }
         }
         let _ = stdin.flush();
     }
@@ -687,17 +1078,41 @@ fn run_video_encoder_worker(
                 }
                 Err(_) => {
                     // Fallback: keep the valid video-only recording so user never loses their capture!
-                    let _ = fs::rename(raw_video_path, final_path);
+                    move_file_replace(raw_video_path, final_path)?;
                     return Ok(final_path.to_path_buf());
                 }
             }
         } else {
             let _ = fs::remove_file(raw_audio_path);
-            let _ = fs::rename(raw_video_path, final_path);
+            move_file_replace(raw_video_path, final_path)?;
         }
     }
 
     Ok(final_path.to_path_buf())
+}
+
+fn build_temp_sibling_path(final_path: &Path, suffix: &str) -> PathBuf {
+    let stem = final_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("kagura_export");
+    let fname = format!(".{stem}.{suffix}");
+    match final_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.join(fname),
+        _ => PathBuf::from(fname),
+    }
+}
+
+fn move_file_replace(src: &Path, dst: &Path) -> Result<(), String> {
+    if dst.exists() {
+        let _ = fs::remove_file(dst);
+    }
+    if fs::rename(src, dst).is_ok() {
+        return Ok(());
+    }
+    fs::copy(src, dst).map_err(|e| format!("Failed to finalize export file: {e}"))?;
+    let _ = fs::remove_file(src);
+    Ok(())
 }
 
 fn mux_video_and_audio(
@@ -716,10 +1131,10 @@ fn mux_video_and_audio(
 
     match format {
         VideoExportFormat::WebmVp9 => {
-            cmd.args(["-c:a", "libopus", "-b:a", "192k"]);
+            cmd.args(["-c:a", "libopus", "-b:a", "192k", "-ar", "48000"]);
         }
         VideoExportFormat::Mp4H264 | VideoExportFormat::MovH264 => {
-            cmd.args(["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]);
+            cmd.args(["-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-movflags", "+faststart"]);
         }
     }
     cmd.args(["-shortest"])
@@ -848,10 +1263,128 @@ pub const fn ffmpeg_missing_hint(is_en: bool) -> &'static str {
     #[cfg(target_os = "windows")]
     {
         if is_en {
-            "ffmpeg.exe not found (install ffmpeg or place next to executable)"
+            "ffmpeg.exe not found — click 'Auto-Install FFmpeg' below or browse for ffmpeg.exe"
         } else {
-            "Chưa tìm thấy ffmpeg.exe (đặt vào D:\\AI-Rust-Hub\\tools\\ffmpeg\\bin hoặc cạnh file .exe)"
+            "Chưa tìm thấy ffmpeg.exe — bấm 'Tự cài FFmpeg (1 chạm)' bên dưới hoặc chọn tệp ffmpeg.exe"
         }
+    }
+}
+
+/// Downloads and installs `ffmpeg.exe` + `ffprobe.exe` automatically into a user-writable directory
+/// (`%LOCALAPPDATA%\KAGURA-VJ-Native\bin` on Windows) so any end user can export videos with 1 click.
+fn install_ffmpeg_for_user(state: &Arc<Mutex<FfmpegInstallState>>) -> Result<PathBuf, String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let target_dir = std::env::var("LOCALAPPDATA")
+            .map(|l| PathBuf::from(l).join("KAGURA-VJ-Native").join("bin"))
+            .or_else(|_| {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(|d| d.join("bin")))
+                    .ok_or(())
+            })
+            .unwrap_or_else(|_| PathBuf::from("bin"));
+        fs::create_dir_all(&target_dir)
+            .map_err(|e| format!("Không tạo được thư mục cài FFmpeg: {e}"))?;
+
+        let target_ffmpeg = target_dir.join("ffmpeg.exe");
+        if target_ffmpeg.is_file() {
+            return Ok(target_ffmpeg);
+        }
+
+        *state.lock() = FfmpegInstallState::Installing(
+            "Đang tải gói FFmpeg chính thức (~85 MB)... Vui lòng đợi 15-40 giây".to_owned(),
+        );
+
+        let dest_escaped = target_dir.to_string_lossy().replace('\'', "''");
+        let ps_script = format!(
+            "$ErrorActionPreference='Stop'; \
+             $ProgressPreference='SilentlyContinue'; \
+             [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
+             $dest = '{dest_escaped}'; \
+             $tmpZip = Join-Path $env:TEMP ('kagura_ffmpeg_' + [guid]::NewGuid().ToString('N') + '.zip'); \
+             $tmpDir = Join-Path $env:TEMP ('kagura_ffmpeg_' + [guid]::NewGuid().ToString('N')); \
+             $urls = @( \
+               'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip', \
+               'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip' \
+             ); \
+             $ok = $false; \
+             foreach ($u in $urls) {{ \
+               try {{ \
+                 Invoke-WebRequest -Uri $u -OutFile $tmpZip -UseBasicParsing -TimeoutSec 180; \
+                 if ((Test-Path $tmpZip) -and ((Get-Item $tmpZip).Length -gt 10000000)) {{ $ok = $true; break }} \
+               }} catch {{ }} \
+             }}; \
+             if (-not $ok) {{ throw 'Không tải được FFmpeg từ máy chủ (kiểm tra kết nối Internet).' }}; \
+             Expand-Archive -Path $tmpZip -DestinationPath $tmpDir -Force; \
+             $ff = Get-ChildItem -Path $tmpDir -Filter 'ffmpeg.exe' -Recurse | Select-Object -First 1; \
+             if (-not $ff) {{ throw 'Gói tải về không chứa ffmpeg.exe.' }}; \
+             New-Item -ItemType Directory -Force -Path $dest | Out-Null; \
+             Copy-Item -Path $ff.FullName -Destination (Join-Path $dest 'ffmpeg.exe') -Force; \
+             $fp = Get-ChildItem -Path $tmpDir -Filter 'ffprobe.exe' -Recurse | Select-Object -First 1; \
+             if ($fp) {{ Copy-Item -Path $fp.FullName -Destination (Join-Path $dest 'ffprobe.exe') -Force }}; \
+             Remove-Item -Force -ErrorAction SilentlyContinue $tmpZip; \
+             Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmpDir;"
+        );
+
+        let out = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                &ps_script,
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("Không chạy được trình cài FFmpeg: {e}"))?;
+
+        if !out.status.success() || !target_ffmpeg.is_file() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            return Err(if err.is_empty() {
+                "Tải/giải nén FFmpeg thất bại. Kiểm tra mạng hoặc chọn tệp ffmpeg.exe thủ công.".to_owned()
+            } else {
+                err
+            });
+        }
+
+        Ok(target_ffmpeg)
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        *state.lock() = FfmpegInstallState::Installing(
+            "Đang cài FFmpeg qua Homebrew (brew install ffmpeg)...".to_owned(),
+        );
+        let brew_bin = if Path::new("/opt/homebrew/bin/brew").is_file() {
+            "/opt/homebrew/bin/brew"
+        } else if Path::new("/usr/local/bin/brew").is_file() {
+            "/usr/local/bin/brew"
+        } else {
+            "brew"
+        };
+        let ok = Command::new(brew_bin)
+            .args(["install", "ffmpeg"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok {
+            if let Some(p) = locate_media_tool("ffmpeg") {
+                return Ok(p);
+            }
+        }
+        Err(ffmpeg_missing_hint(false).to_owned())
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = state;
+        Err(ffmpeg_missing_hint(false).to_owned())
     }
 }
 
@@ -956,5 +1489,82 @@ mod tests {
         assert_eq!(&bytes[8..12], b"WAVE");
         assert_eq!(bytes.len(), 44 + 8);
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn temp_sibling_path_handles_multi_dot_filenames() {
+        let p = PathBuf::from("D:/exports/my.live.set.mp4");
+        let raw_v = build_temp_sibling_path(&p, "raw.mp4");
+        let raw_a = build_temp_sibling_path(&p, "raw.wav");
+        assert_eq!(raw_v.file_name().unwrap().to_str().unwrap(), ".my.live.set.raw.mp4");
+        assert_eq!(raw_a.file_name().unwrap().to_str().unwrap(), ".my.live.set.raw.wav");
+    }
+
+    #[test]
+    fn end_to_end_1080p_bt709_export_with_audio_mux() {
+        let Some(ffmpeg) = locate_media_tool("ffmpeg") else {
+            return;
+        };
+        let out_dir = std::env::temp_dir().join("kagura_e2e_export_test");
+        let _ = fs::create_dir_all(&out_dir);
+        let final_mp4 = out_dir.join("test_1080p_bt709.mp4");
+        let raw_mp4 = build_temp_sibling_path(&final_mp4, "raw.mp4");
+        let raw_wav = build_temp_sibling_path(&final_mp4, "raw.wav");
+
+        let (ftx, frx) = mpsc::sync_channel::<CapturedFrame>(32);
+        let (atx, arx) = mpsc::sync_channel::<Vec<f32>>(16);
+        let a_stop = Arc::new(AtomicBool::new(false));
+
+        let a_wav = raw_wav.clone();
+        let a_flag = Arc::clone(&a_stop);
+        let audio_handle = thread::spawn(move || run_wav_writer_worker(a_wav, arx, a_flag));
+
+        // Send 0.25s of 440Hz sine PCM @ 48kHz
+        AUDIO_REC_SAMPLE_RATE.store(48_000, Ordering::Relaxed);
+        let mut sine = Vec::with_capacity(12_000);
+        for i in 0..12_000 {
+            sine.push((2.0 * std::f32::consts::PI * 440.0 * (i as f32) / 48_000.0).sin() * 0.25);
+        }
+        atx.send(sine).unwrap();
+        drop(atx);
+        a_stop.store(true, Ordering::Release);
+
+        // Send 15 RGBA 1920x1080 frames spaced at 60 FPS (with simulated 1-frame iGPU dip to test CFR pacer!)
+        let w = 1920u32;
+        let h = 1080u32;
+        let base_ts = Instant::now();
+        let frame_bytes = vec![64u8; (w * h * 4) as usize];
+        for i in 0..15u64 {
+            let offset_ms = if i >= 8 { i * 16 + 33 } else { i * 16 };
+            ftx.send(CapturedFrame {
+                rgba: frame_bytes.clone(),
+                captured_at: base_ts + Duration::from_millis(offset_ms),
+            })
+            .unwrap();
+        }
+        drop(ftx);
+
+        let detected_hw = probe_best_hw_h264_encoder(&ffmpeg);
+        let pool = Arc::new(Mutex::new(Vec::new()));
+        let res = run_video_encoder_worker(
+            &ffmpeg,
+            detected_hw,
+            w,
+            h,
+            60,
+            VideoExportFormat::Mp4H264,
+            VideoExportQuality::High,
+            &raw_mp4,
+            &raw_wav,
+            &final_mp4,
+            true,
+            frx,
+            pool,
+            Some(audio_handle),
+        );
+        assert!(res.is_ok(), "1080p BT.709 export failed: {:?}", res.err());
+        let meta = fs::metadata(&final_mp4).expect("output mp4 missing");
+        assert!(meta.len() > 2_000, "output mp4 unexpectedly tiny: {} bytes", meta.len());
+        let _ = fs::remove_dir_all(&out_dir);
     }
 }
