@@ -12,9 +12,9 @@
 //!    video (`-c:v copy`) and muxes AAC/Opus audio in `< 0.5s` with zero dual-pipe deadlock risk.
 
 use std::fs::{self, File};
-use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::Arc;
@@ -1137,7 +1137,73 @@ fn spawn_hw_encoder_probe(ffmpeg: PathBuf, slot: Arc<Mutex<HwH264Encoder>>) {
         });
 }
 
-fn probe_single_encoder(ffmpeg: &Path, encoder_name: &str) -> bool {
+fn spawn_stderr_drainer(stderr: Option<ChildStderr>) -> JoinHandle<String> {
+    thread::Builder::new()
+        .name("kagura-ffmpeg-stderr".to_owned())
+        .spawn(move || {
+            let Some(mut pipe) = stderr else {
+                return String::new();
+            };
+            let mut buf = Vec::with_capacity(4096);
+            let mut chunk = [0u8; 2048];
+            while let Ok(n) = pipe.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                // Keep only the last 32 KB so long exports never grow RAM unbounded
+                if buf.len() > 32 * 1024 {
+                    let drop_len = buf.len() - 16 * 1024;
+                    buf.drain(..drop_len);
+                }
+            }
+            String::from_utf8_lossy(&buf).trim().to_owned()
+        })
+        .unwrap_or_else(|_| thread::spawn(String::new))
+}
+
+fn format_ffmpeg_failure(
+    hw_encoder: HwH264Encoder,
+    stderr: &str,
+    status: Option<ExitStatus>,
+    pipe_err: Option<&str>,
+) -> String {
+    let trimmed = stderr.trim();
+    if !trimmed.is_empty() {
+        let lines: Vec<&str> = trimmed
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        let tail = if lines.len() > 3 {
+            lines[lines.len() - 3..].join(" | ")
+        } else {
+            lines.join(" | ")
+        };
+        return format!("FFmpeg ({}) lỗi: {tail}", hw_encoder.badge_label());
+    }
+    if let Some(st) = status {
+        if !st.success() {
+            return format!(
+                "FFmpeg ({}) thoát bất thường ({st})",
+                hw_encoder.badge_label()
+            );
+        }
+    }
+    if let Some(pe) = pipe_err {
+        return format!("FFmpeg ({}) lỗi pipe: {pe}", hw_encoder.badge_label());
+    }
+    format!("FFmpeg ({}) gặp lỗi không xác định", hw_encoder.badge_label())
+}
+
+fn verify_h264_encoder_at_target(
+    ffmpeg: &Path,
+    hw_encoder: HwH264Encoder,
+    width: u32,
+    height: u32,
+    fps: u32,
+    quality: VideoExportQuality,
+) -> bool {
     let mut cmd = Command::new(ffmpeg);
     cmd.args([
         "-hide_banner",
@@ -1146,18 +1212,15 @@ fn probe_single_encoder(ffmpeg: &Path, encoder_name: &str) -> bool {
         "-f",
         "lavfi",
         "-i",
-        "color=black:s=256x144:d=0.05",
+        &format!("color=black:s={width}x{height}:r={fps}:d=0.05"),
         "-frames:v",
         "1",
-        "-c:v",
-        encoder_name,
-        "-f",
-        "null",
-        "-",
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::null())
-    .stderr(Stdio::null());
+    ]);
+    append_h264_encoder_args(&mut cmd, hw_encoder, width, quality, false);
+    cmd.args(["-f", "null", "-"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
 
     #[cfg(target_os = "windows")]
     {
@@ -1169,21 +1232,25 @@ fn probe_single_encoder(ffmpeg: &Path, encoder_name: &str) -> bool {
     cmd.status().is_ok_and(|s| s.success())
 }
 
+fn probe_single_encoder(ffmpeg: &Path, hw_encoder: HwH264Encoder) -> bool {
+    verify_h264_encoder_at_target(ffmpeg, hw_encoder, 640, 360, 60, VideoExportQuality::Balanced)
+}
+
 fn probe_best_hw_h264_encoder(ffmpeg: &Path) -> HwH264Encoder {
     #[cfg(target_os = "windows")]
-    let candidates: &[(&str, HwH264Encoder)] = &[
-        ("h264_nvenc", HwH264Encoder::Nvenc),
-        ("h264_qsv", HwH264Encoder::Qsv),
-        ("h264_amf", HwH264Encoder::Amf),
-        ("h264_mf", HwH264Encoder::MediaFoundation),
+    let candidates: &[HwH264Encoder] = &[
+        HwH264Encoder::Nvenc,
+        HwH264Encoder::Qsv,
+        HwH264Encoder::Amf,
+        HwH264Encoder::MediaFoundation,
     ];
     #[cfg(target_os = "macos")]
-    let candidates: &[(&str, HwH264Encoder)] = &[("h264_videotoolbox", HwH264Encoder::VideoToolbox)];
+    let candidates: &[HwH264Encoder] = &[HwH264Encoder::VideoToolbox];
     #[cfg(all(unix, not(target_os = "macos")))]
-    let candidates: &[(&str, HwH264Encoder)] = &[("h264_nvenc", HwH264Encoder::Nvenc)];
+    let candidates: &[HwH264Encoder] = &[HwH264Encoder::Nvenc];
 
-    for &(name, enc) in candidates {
-        if probe_single_encoder(ffmpeg, name) {
+    for &enc in candidates {
+        if probe_single_encoder(ffmpeg, enc) {
             return enc;
         }
     }
@@ -1425,11 +1492,22 @@ fn run_video_encoder_worker(
     recycle_pool: Arc<Mutex<Vec<Vec<u8>>>>,
     audio_worker: Option<JoinHandle<usize>>,
 ) -> Result<PathBuf, String> {
-    let mut child = spawn_ffmpeg_video_encoder(ffmpeg, hw_encoder, width, height, fps, format, quality, raw_video_path)?;
+    let effective_hw = if matches!(format, VideoExportFormat::Mp4H264 | VideoExportFormat::MovH264)
+        && hw_encoder != HwH264Encoder::CpuX264
+        && !verify_h264_encoder_at_target(ffmpeg, hw_encoder, width, height, fps, quality)
+    {
+        HwH264Encoder::CpuX264
+    } else {
+        hw_encoder
+    };
+    let mut child =
+        spawn_ffmpeg_video_encoder(ffmpeg, effective_hw, width, height, fps, format, quality, raw_video_path)?;
+    let stderr_handle = spawn_stderr_drainer(child.stderr.take());
     let expected_len = (width as usize) * (height as usize) * 3 / 2;
     let mut frames_written = 0u64;
     let mut first_ts: Option<Instant> = None;
     let mut prev_frame: Option<Vec<u8>> = None;
+    let mut pipe_err: Option<String> = None;
     let fps_f = f64::from(fps.clamp(15, 60));
 
     if let Some(mut stdin) = child.stdin.take() {
@@ -1445,14 +1523,19 @@ fn run_video_encoder_worker(
             if let Some(prev) = &prev_frame {
                 let mut dup_count = 0u32;
                 while frames_written < target_idx && dup_count < 30 {
-                    if stdin.write_all(prev).is_err() {
+                    if let Err(e) = stdin.write_all(prev) {
+                        pipe_err = Some(e.to_string());
                         break;
                     }
                     frames_written += 1;
                     dup_count += 1;
                 }
             }
-            if stdin.write_all(&pkt.rgba).is_err() {
+            if pipe_err.is_some() {
+                break;
+            }
+            if let Err(e) = stdin.write_all(&pkt.rgba) {
+                pipe_err = Some(e.to_string());
                 break;
             }
             frames_written += 1;
@@ -1468,21 +1551,22 @@ fn run_video_encoder_worker(
         let _ = stdin.flush();
     }
 
-    let output = child
-        .wait_with_output()
+    let status = child
+        .wait()
         .map_err(|e| format!("ffmpeg wait failed: {e}"))?;
+    let stderr_text = stderr_handle.join().unwrap_or_default();
 
     let audio_samples = audio_worker.and_then(|h| h.join().ok()).unwrap_or(0);
 
-    if !output.status.success() {
+    if !status.success() || pipe_err.is_some() {
         let _ = fs::remove_file(raw_video_path);
         let _ = fs::remove_file(raw_audio_path);
-        let err = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        return Err(if err.is_empty() {
-            format!("ffmpeg exited with status {}", output.status)
-        } else {
-            err
-        });
+        return Err(format_ffmpeg_failure(
+            effective_hw,
+            &stderr_text,
+            Some(status),
+            pipe_err.as_deref(),
+        ));
     }
 
     if frames_written == 0 {
@@ -1722,6 +1806,100 @@ fn preanalyze_audio_for_offline_render(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn run_offline_encode_pass(
+    ffmpeg: &Path,
+    hw_encoder: HwH264Encoder,
+    width: u32,
+    height: u32,
+    fps: u32,
+    format: VideoExportFormat,
+    quality: VideoExportQuality,
+    loop_secs: u32,
+    total_frames: u64,
+    phase_label: &str,
+    render_path: &Path,
+    job: &crate::gpu_stage::OfflineRenderSceneSpec,
+    state: &Arc<Mutex<ExportState>>,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(), String> {
+    let mut child =
+        spawn_ffmpeg_video_encoder(ffmpeg, hw_encoder, width, height, fps, format, quality, render_path)?;
+    // Drain stderr continuously on a background thread so Windows' 4 KB pipe buffer never deadlocks ffmpeg!
+    let stderr_handle = spawn_stderr_drainer(child.stderr.take());
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "Failed to open ffmpeg stdin pipe".to_owned())?;
+
+    let started = Instant::now();
+    let render_res = crate::gpu_stage::render_offline_nv12_stream(
+        width,
+        height,
+        fps,
+        total_frames,
+        job,
+        cancel,
+        |nv12_frame, done_idx| {
+            stdin
+                .write_all(nv12_frame)
+                .map_err(|e| format!("ffmpeg pipe write error: {e}"))?;
+            if done_idx % 12 == 0 || done_idx == total_frames {
+                let elapsed = started.elapsed().as_secs_f32().max(0.05);
+                let video_secs_done = (done_idx as f32) / (fps as f32);
+                let speed_x = video_secs_done / elapsed;
+                let rem_frames = total_frames.saturating_sub(done_idx) as f32;
+                let fps_actual = (done_idx as f32) / elapsed;
+                let eta_secs = if fps_actual > 0.1 {
+                    (rem_frames / fps_actual).ceil() as u32
+                } else {
+                    loop_secs
+                };
+                *state.lock() = ExportState::RenderingOffline {
+                    done_frames: done_idx,
+                    total_frames,
+                    speed_x,
+                    eta_secs,
+                    phase: phase_label.to_owned(),
+                };
+            }
+            Ok(())
+        },
+    );
+
+    let _ = stdin.flush();
+    drop(stdin);
+
+    let status = child
+        .wait()
+        .map_err(|e| format!("ffmpeg wait failed: {e}"))?;
+    let stderr_text = stderr_handle.join().unwrap_or_default();
+
+    if cancel.load(Ordering::Acquire) {
+        let _ = fs::remove_file(render_path);
+        return Err("Cancelled".to_owned());
+    }
+
+    // Surface REAL ffmpeg stderr BEFORE falling back to raw OS pipe error (e.g. Windows os error 109)!
+    if let Err(ref r_err) = render_res {
+        if !r_err.starts_with("ffmpeg pipe write error:") {
+            let _ = fs::remove_file(render_path);
+            return Err(r_err.clone());
+        }
+    }
+    if !status.success() || render_res.is_err() {
+        let _ = fs::remove_file(render_path);
+        let pipe_err = render_res.as_ref().err().map(String::as_str);
+        return Err(format_ffmpeg_failure(
+            hw_encoder,
+            &stderr_text,
+            Some(status),
+            pipe_err,
+        ));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_offline_direct_worker(
     ffmpeg: &Path,
     hw_encoder: HwH264Encoder,
@@ -1760,13 +1938,18 @@ fn run_offline_direct_worker(
         job.preanalyzed_audio = Some(frames);
     }
 
-    let mut child = spawn_ffmpeg_video_encoder(ffmpeg, hw_encoder, width, height, fps, format, quality, render_path)?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| "Failed to open ffmpeg stdin pipe".to_owned())?;
+    // Pre-validate HW encoder at the ACTUAL target resolution & encoder flags (~60 ms).
+    // If Intel QSV / NVENC / AMF / MF rejects 2K/4K or flags, drop cleanly to CPU x264 before rendering!
+    let is_h264 = matches!(format, VideoExportFormat::Mp4H264 | VideoExportFormat::MovH264);
+    let mut active_hw = if is_h264
+        && hw_encoder != HwH264Encoder::CpuX264
+        && !verify_h264_encoder_at_target(ffmpeg, hw_encoder, width, height, fps, quality)
+    {
+        HwH264Encoder::CpuX264
+    } else {
+        hw_encoder
+    };
 
-    let started = Instant::now();
     let phase_label = if offline_audio_path.is_some() {
         format!(
             "Render đập theo nhạc {:02}:{:02} ({fps} FPS)",
@@ -1779,60 +1962,57 @@ fn run_offline_direct_worker(
         format!("Render trực tiếp {effective_secs}s ({fps} FPS)")
     };
 
-    let render_res = crate::gpu_stage::render_offline_nv12_stream(
+    let first_pass = run_offline_encode_pass(
+        ffmpeg,
+        active_hw,
         width,
         height,
         fps,
+        format,
+        quality,
+        loop_secs,
         total_frames,
+        &phase_label,
+        render_path,
         &job,
+        state,
         cancel,
-        |nv12_frame, done_idx| {
-            stdin
-                .write_all(nv12_frame)
-                .map_err(|e| format!("ffmpeg pipe write error: {e}"))?;
-            if done_idx % 12 == 0 || done_idx == total_frames {
-                let elapsed = started.elapsed().as_secs_f32().max(0.05);
-                let video_secs_done = (done_idx as f32) / (fps as f32);
-                let speed_x = video_secs_done / elapsed;
-                let rem_frames = total_frames.saturating_sub(done_idx) as f32;
-                let fps_actual = (done_idx as f32) / elapsed;
-                let eta_secs = if fps_actual > 0.1 {
-                    (rem_frames / fps_actual).ceil() as u32
-                } else {
-                    loop_secs
-                };
-                *state.lock() = ExportState::RenderingOffline {
-                    done_frames: done_idx,
-                    total_frames,
-                    speed_x,
-                    eta_secs,
-                    phase: phase_label.clone(),
-                };
-            }
-            Ok(())
-        },
     );
 
-    let _ = stdin.flush();
-    drop(stdin);
-
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("ffmpeg wait failed: {e}"))?;
-
-    render_res?;
-    if cancel.load(Ordering::Acquire) {
-        let _ = fs::remove_file(render_path);
-        return Err("Cancelled".to_owned());
-    }
-    if !output.status.success() {
-        let _ = fs::remove_file(render_path);
-        let err = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        return Err(if err.is_empty() {
-            format!("ffmpeg exited with status {}", output.status)
+    if let Err(first_err) = first_pass {
+        if cancel.load(Ordering::Acquire) {
+            return Err("Cancelled".to_owned());
+        }
+        // Automatic seamless fallback to CPU libx264 if a hardware encoder crashed mid-stream (os error 109)!
+        if is_h264 && active_hw != HwH264Encoder::CpuX264 {
+            active_hw = HwH264Encoder::CpuX264;
+            let fallback_phase = format!("{phase_label} · CPU x264");
+            *state.lock() = ExportState::RenderingOffline {
+                done_frames: 0,
+                total_frames,
+                speed_x: 0.0,
+                eta_secs: loop_secs,
+                phase: fallback_phase.clone(),
+            };
+            run_offline_encode_pass(
+                ffmpeg,
+                active_hw,
+                width,
+                height,
+                fps,
+                format,
+                quality,
+                loop_secs,
+                total_frames,
+                &fallback_phase,
+                render_path,
+                &job,
+                state,
+                cancel,
+            )?;
         } else {
-            err
-        });
+            return Err(first_err);
+        }
     }
 
     if let Some(audio_p) = offline_audio_path {
@@ -2726,5 +2906,33 @@ mod tests {
         assert!((1..=3).contains(&dur), "unexpected duration: {dur}");
         let _ = fs::remove_file(&wav_path);
         let _ = fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn format_ffmpeg_failure_prefers_real_stderr_over_pipe_109() {
+        let msg = format_ffmpeg_failure(
+            HwH264Encoder::Qsv,
+            "line 1\n[h264_qsv] Error initializing encoder: MFX_ERR_UNSUPPORTED\n",
+            None,
+            Some("ffmpeg pipe write error: The pipe has been ended. (os error 109)"),
+        );
+        assert!(msg.contains("Intel QSV"), "missing encoder name: {msg}");
+        assert!(msg.contains("MFX_ERR_UNSUPPORTED"), "missing real stderr: {msg}");
+        assert!(!msg.contains("os error 109"), "should not mask real stderr: {msg}");
+    }
+
+    #[test]
+    fn verify_h264_encoder_at_target_accepts_cpu_x264() {
+        let Some(ffmpeg) = locate_media_tool("ffmpeg") else {
+            return;
+        };
+        assert!(verify_h264_encoder_at_target(
+            &ffmpeg,
+            HwH264Encoder::CpuX264,
+            1280,
+            720,
+            60,
+            VideoExportQuality::Balanced,
+        ));
     }
 }

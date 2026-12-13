@@ -1,16 +1,17 @@
-# KAGURA VJ v3.4.6 — 100% Pure Rust GPU Visual Performance Engine
+# KAGURA VJ v3.4.7 — 100% Pure Rust GPU Visual Performance Engine
 
 **Created by Trần Bình** · *Zero WebView2 · Zero Browser Overhead · Uncapped Max FPS Native `wgpu` (DX12 / Metal / Vulkan)*
 
-![KAGURA VJ v3.4.6 Control Deck](docs/images/kagura-v3-control-scenes.png)
+![KAGURA VJ v3.4.7 Control Deck](docs/images/kagura-v3-control-scenes.png)
 
-> **KAGURA VJ v3.4.6** là phần mềm trình diễn thị giác sân khấu (DJ / VJ Live Visual Engine) viết **100% bằng Rust thuần (`eframe` + `wgpu` + `cpal` + `rustfft` + `symphonia`)**, loại bỏ hoàn toàn WebView2 / Electron / Node.js để đạt FPS cực cao (Uncapped Max FPS trên GPU rời, 60 FPS mượt mà trên iGPU) trên **Windows · macOS Universal (Apple Silicon + Intel) · Linux (Wayland/X11)**.
+> **KAGURA VJ v3.4.7** là phần mềm trình diễn thị giác sân khấu (DJ / VJ Live Visual Engine) viết **100% bằng Rust thuần (`eframe` + `wgpu` + `cpal` + `rustfft` + `symphonia`)**, loại bỏ hoàn toàn WebView2 / Electron / Node.js để đạt FPS cực cao (Uncapped Max FPS trên GPU rời, 60 FPS mượt mà trên iGPU) trên **Windows · macOS Universal (Apple Silicon + Intel) · Linux (Wayland/X11)**.
 
 ---
 
-## Điểm nổi bật mới trong v3.4.6
+## Điểm nổi bật mới trong v3.4.7
 
-- **Xuất Video Trực Tiếp Offline 60 FPS (GPU NV12 + Tăng tốc phần cứng)**:
+- **Xuất Video Trực Tiếp Offline 60 FPS (GPU NV12 + Tăng tốc phần cứng + Tự động chống lỗi Pipe)**:
+  - **Sửa triệt để lỗi `ffmpeg pipe write error (os error 109)`**: tự động kiểm chứng bộ mã hóa phần cứng ở đúng độ phân giải/FPS mục tiêu trước khi render, xả luồng `stderr` liên tục trên luồng nền (chống đầy buffer 4 KB trên Windows khi xuất video dài), tự động chuyển mượt sang **CPU `libx264`** nếu driver GPU (`Intel QSV` / `NVENC` / `AMF` / `MediaFoundation`) từ chối hoặc ngắt giữa chừng, và hiển thị rõ lỗi gốc của `ffmpeg`.
   - Nhập trực tiếp thời lượng (**Phút / Giây**, VD: `10p`, `30p`) để render thẳng trên luồng GPU nền (**0 rớt khung, 60.000 FPS tuyệt đối**, bật **Siêu tốc Loop BPM** giúp xuất video 10 phút chỉ trong ~20 giây).
   - Tự động nhận diện bộ mã hóa phần cứng tốt nhất (**Intel QuickSync QSV · NVIDIA NVENC · AMD AMF · Windows MediaFoundation · Apple VideoToolbox**), đóng gói **BT.709 NV12 ngay trên GPU** (giảm 62.5% băng thông DMA/Pipe, 0% CPU swscale), đồng bộ **HDR 16-bit / sRGB**, đường bao mượt **Trapcode Sound Keys**, tốc độ **AE Timewarp** và tự động hiện/ẩn Chữ & Logo theo đúng nút `Chữ/Logo [Space]` của phần mềm.
 - **Lấy Nhạc Từ Video & Nền Tảng Khác (Đập đúng nhịp đến hết bài nhạc)**:
@@ -27,11 +28,11 @@
 
 ---
 
-## Ảnh Thực Tế v3.4.6
+## Ảnh Thực Tế v3.4.7
 
-| Bảng Cập Nhật v3.4.6 (Studio Modal) | Tab Chữ & Logo (339 FPS Uncapped) |
+| Bảng Cập Nhật v3.4.7 (Studio Modal) | Tab Chữ & Logo (339 FPS Uncapped) |
 | :---: | :---: |
-| ![KAGURA VJ v3.4.6 What's New](docs/images/kagura-v34-whats-new.png) | ![KAGURA VJ v3.4.6 Overlay Tab](docs/images/kagura-v34-overlay-tab.png) |
+| ![KAGURA VJ v3.4.7 What's New](docs/images/kagura-v34-whats-new.png) | ![KAGURA VJ v3.4.7 Overlay Tab](docs/images/kagura-v34-overlay-tab.png) |
 
 | Sân khấu Pure Typography (`F11`) | Cảnh Nhân Vật Anime Zen | Cảnh Nhân Vật Anime Dark |
 | :---: | :---: | :---: |
@@ -39,17 +40,17 @@
 
 ---
 
-## Tải & Cài Đặt (v3.4.6)
+## Tải & Cài Đặt (v3.4.7)
 
-Tải trực tiếp tại trang **[GitHub Releases v3.4.6](https://github.com/tranbinhdes/kagura-vj/releases/tag/v3.4.6)**:
+Tải trực tiếp tại trang **[GitHub Releases v3.4.7](https://github.com/tranbinhdes/kagura-vj/releases/tag/v3.4.7)**:
 
 | Hệ điều hành | Gói cài đặt | Mô tả |
 | :--- | :--- | :--- |
-| **Windows 10/11 (x64)** | `KAGURA-VJ-Native-v3.4.6-Windows-Setup.exe` | **Khuyên dùng** — Trình cài đặt chuẩn (`~45.8 MB`), tích hợp sẵn **FFmpeg 100% Offline** + Embedded Neural AI |
-| **Windows 10/11 (x64)** | `KAGURA-VJ-Native-v3.4.6-Windows-Setup-Full-Local-AI.exe` | Trình cài đặt đầy đủ kèm **FFmpeg Offline** + Local Ollama AI (`qwen2.5:3b`) |
-| **Windows 10/11 (x64)** | `KAGURA-VJ-Native-v3.4.6-Portable.exe` | Bản Portable chạy ngay (`~18.8 MB`, có nút **Tự cài FFmpeg 1 chạm** bên trong) |
-| **macOS (Universal M1–M4 + Intel)** | `KAGURA-VJ-v3.4.6-macOS-Universal.tar.gz` | Native Metal + CoreAudio `.app` Bundle (có icon `.icns`, ad-hoc codesign, hỗ trợ `Cmd+Ctrl+F` & BlackHole 2ch) |
-| **Linux (x86_64 · Wayland / X11)** | `KAGURA-VJ-v3.4.6-Linux-x86_64.tar.gz` | Native Vulkan + ALSA/PipeWire/PulseAudio `.monitor` (không cần WebKitGTK, có `.desktop` + icon) |
+| **Windows 10/11 (x64)** | `KAGURA-VJ-Native-v3.4.7-Windows-Setup.exe` | **Khuyên dùng** — Trình cài đặt chuẩn (`~45.8 MB`), tích hợp sẵn **FFmpeg 100% Offline** + Embedded Neural AI |
+| **Windows 10/11 (x64)** | `KAGURA-VJ-Native-v3.4.7-Windows-Setup-Full-Local-AI.exe` | Trình cài đặt đầy đủ kèm **FFmpeg Offline** + Local Ollama AI (`qwen2.5:3b`) |
+| **Windows 10/11 (x64)** | `KAGURA-VJ-Native-v3.4.7-Portable.exe` | Bản Portable chạy ngay (`~18.8 MB`, có nút **Tự cài FFmpeg 1 chạm** bên trong) |
+| **macOS (Universal M1–M4 + Intel)** | `KAGURA-VJ-v3.4.7-macOS-Universal.tar.gz` | Native Metal + CoreAudio `.app` Bundle (có icon `.icns`, ad-hoc codesign, hỗ trợ `Cmd+Ctrl+F` & BlackHole 2ch) |
+| **Linux (x86_64 · Wayland / X11)** | `KAGURA-VJ-v3.4.7-Linux-x86_64.tar.gz` | Native Vulkan + ALSA/PipeWire/PulseAudio `.monitor` (không cần WebKitGTK, có `.desktop` + icon) |
 
 ### Cài đặt nhanh trên macOS & Linux từ mã nguồn
 
