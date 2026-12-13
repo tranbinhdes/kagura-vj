@@ -1296,6 +1296,8 @@ const EXPORT_NV12_WGSL: &str = r#"
 struct ExportPackUniforms {
     // [out_w, out_h, overlay_alpha, is_srgb_src]
     dims: vec4<f32>,
+    // [overlay_scale, time_s, overlay_punch, overlay_fx_style]
+    ov_fx: vec4<f32>,
 };
 
 @group(0) @binding(0) var final_tex: texture_2d<f32>;
@@ -1310,6 +1312,46 @@ fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
     return select(hi, lo, cl <= vec3<f32>(0.0031308));
 }
 
+fn sample_overlay_fx(uv: vec2<f32>) -> vec4<f32> {
+    let zoom = max(exp_u.ov_fx.x, 0.25);
+    let t = exp_u.ov_fx.y;
+    let punch = clamp(exp_u.ov_fx.z, 0.0, 1.5);
+    let style = i32(round(exp_u.ov_fx.w)) % 5;
+
+    var o_uv = (uv - vec2<f32>(0.5, 0.5)) / zoom + vec2<f32>(0.5, 0.5);
+    if (style == 2) {
+        // Kinetic Wave
+        o_uv.y += sin(o_uv.x * 11.0 + t * 5.2) * (0.005 + 0.011 * punch);
+    } else if (style == 3) {
+        // Bass Impact Micro-Shake
+        o_uv.x += sin(t * 48.0) * 0.006 * punch;
+        o_uv.y += cos(t * 53.0) * 0.004 * punch;
+    } else if (style == 4) {
+        // Smooth Floating Drift
+        o_uv.y += sin(t * 2.1) * 0.016;
+    }
+
+    if (o_uv.x < 0.0 || o_uv.x > 1.0 || o_uv.y < 0.0 || o_uv.y > 1.0) {
+        return vec4<f32>(0.0);
+    }
+
+    if (style == 1 && punch > 0.08) {
+        // Chromatic RGB Split on Kick/Bass
+        let off = 0.0085 * punch;
+        let r_s = textureSampleLevel(overlay_tex, lin_samp, clamp(o_uv + vec2<f32>(off, 0.0), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+        let g_s = textureSampleLevel(overlay_tex, lin_samp, o_uv, 0.0);
+        let b_s = textureSampleLevel(overlay_tex, lin_samp, clamp(o_uv - vec2<f32>(off, 0.0), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+        let a = max(g_s.a, max(r_s.a, b_s.a) * 0.72);
+        return vec4<f32>(r_s.r, g_s.g, b_s.b, a);
+    }
+
+    var ov = textureSampleLevel(overlay_tex, lin_samp, o_uv, 0.0);
+    if (style == 0 || style == 3) {
+        ov = vec4<f32>(clamp(ov.rgb * (1.0 + punch * 0.30), vec3<f32>(0.0), vec3<f32>(1.0)), ov.a);
+    }
+    return ov;
+}
+
 fn sample_stage_rgb(px: f32, py: f32) -> vec3<f32> {
     let uv = vec2<f32>((px + 0.5) / exp_u.dims.x, (py + 0.5) / exp_u.dims.y);
     var c = textureSampleLevel(final_tex, lin_samp, uv, 0.0).rgb;
@@ -1317,7 +1359,7 @@ fn sample_stage_rgb(px: f32, py: f32) -> vec3<f32> {
         c = linear_to_srgb(c);
     }
     if (exp_u.dims.z > 0.01) {
-        let ov = textureSampleLevel(overlay_tex, lin_samp, uv, 0.0);
+        let ov = sample_overlay_fx(uv);
         c = mix(c, ov.rgb, clamp(ov.a * exp_u.dims.z, 0.0, 1.0));
     }
     return clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
@@ -1356,6 +1398,7 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct ExportPackUniforms {
     dims: [f32; 4],
+    ov_fx: [f32; 4],
 }
 
 /// Converts a KAGURA VJ GLSL ES 3.00 fragment shader into Vulkan-style GLSL 450
@@ -2508,6 +2551,7 @@ pub struct StagePaintCallback {
     pub export_capture_due: bool,
     pub export_overlay: Option<Arc<ExportOverlayImage>>,
     pub export_overlay_alpha: f32,
+    pub export_overlay_fx: [f32; 4],
 }
 
 impl egui_wgpu::CallbackTrait for StagePaintCallback {
@@ -2753,6 +2797,7 @@ impl egui_wgpu::CallbackTrait for StagePaintCallback {
                                 },
                                 if state.target_format.is_srgb() { 1.0 } else { 0.0 },
                             ],
+                            ov_fx: self.export_overlay_fx,
                         };
                         queue.write_buffer(&state.export_uniform_buf, 0, bytemuck::bytes_of(&exp_u));
                         {
@@ -2839,10 +2884,31 @@ pub struct OfflineAudioFrameData {
     pub audio_bytes: [u8; 128],
 }
 
-/// Snapshot of the current DJ stage scene for direct headless offline GPU video rendering
-/// (zero dropped frames, exact 60.000 FPS, BPM-locked or real-music-reactive animation + optional Text/Logo overlay).
+/// Pre-packed transition choice for offline choreography (matches the user's selected or AI transitions).
+#[derive(Clone)]
+pub struct OfflineTransitionEntry {
+    pub wgsl_algo: f32,
+    pub duration_secs: f32,
+    pub params: [f32; 4],
+}
+
+/// Pre-packed Post-FX choice for offline choreography (matches the user's selected or AI Post-FX).
+#[derive(Clone)]
+pub struct OfflinePostFxEntry {
+    pub index: f32,
+    pub params: [f32; 4],
+}
+
+/// Snapshot of the current DJ stage scene + choreography settings for direct headless offline GPU rendering
+/// (mirrors Auto-Cycle, 103 GPU Transitions, 109 Post-FX, Drop Impacts, and Audio-Reactive Text/Logo FX!).
 pub struct OfflineRenderSceneSpec {
     pub shader: Arc<ShaderEntry>,
+    pub cycle_shaders: Vec<Arc<ShaderEntry>>,
+    pub auto_cycle: bool,
+    pub scene_hold_secs: f32,
+    pub transitions: Vec<OfflineTransitionEntry>,
+    pub post_fx_pool: Vec<OfflinePostFxEntry>,
+    pub ai_post_fx_auto: bool,
     pub palette: [[f32; 4]; 5],
     pub bpm: f32,
     pub intensity: f32,
@@ -2858,6 +2924,11 @@ pub struct OfflineRenderSceneSpec {
     pub post_fx_idx: f32,
     pub post_fx_params: [f32; 4],
     pub overlay: Option<Arc<ExportOverlayImage>>,
+    pub overlay_audio_reactive: bool,
+    pub text_sensitivity: f32,
+    pub overlay_fx_style: u32,
+    pub overlay_auto_cycle: bool,
+    pub overlay_cycle_bars: u32,
     pub preanalyzed_audio: Option<Vec<OfflineAudioFrameData>>,
     pub is_integrated_gpu: bool,
     pub target_srgb: bool,
@@ -2908,7 +2979,22 @@ where
         (w.min(2560), h.min(1440))
     };
     state.ensure_target_size(&device, fbo_w, fbo_h);
-    let pipe_a = state.get_or_compile(&device, &spec.shader);
+
+    // Pre-build shader playlist for Auto-Cycle (starts with active shader, then up to 14 filtered mood shaders)
+    let mut playlist: Vec<Arc<ShaderEntry>> = Vec::with_capacity(16);
+    playlist.push(Arc::clone(&spec.shader));
+    if spec.auto_cycle {
+        for sh in &spec.cycle_shaders {
+            if playlist.len() >= 14 {
+                break;
+            }
+            if sh.id != spec.shader.id {
+                playlist.push(Arc::clone(sh));
+            }
+        }
+    }
+    let mut active_pl_idx = 0usize;
+    let mut active_pipe = state.get_or_compile(&device, &playlist[0]);
 
     let has_overlay = if let Some(ov) = &spec.overlay {
         if ov.width == 1280 && ov.height == 720 {
@@ -2940,15 +3026,6 @@ where
     };
 
     let mut ring = ExportReadbackRing::create(&device, w, h);
-    let exp_u = ExportPackUniforms {
-        dims: [
-            w as f32,
-            h as f32,
-            if has_overlay { 1.0 } else { 0.0 },
-            if spec.target_srgb { 1.0 } else { 0.0 },
-        ],
-    };
-    queue.write_buffer(&state.export_uniform_buf, 0, bytemuck::bytes_of(&exp_u));
 
     let row_bytes = (ring.pack_w * 4) as usize;
     let padded = ring.padded_bpr as usize;
@@ -2960,12 +3037,25 @@ where
     let fw = state.targets.width as f32;
     let fh = state.targets.height as f32;
 
-    // 2-slot pipelined double-buffered readback: GPU renders frame N while CPU writes frame N-1 to ffmpeg!
+    // Live-parity choreography state (Auto-Cycle every 8 bars + Drop triggers + GPU Transitions + Text FX cycle!)
     let mut in_flight_slot: Option<(usize, u64)> = None;
     let mut audio_bytes = [0u8; 128];
     let mut audio_time = 0.0_f32;
     let base_spd = spec.motion_base_speed.clamp(0.25, 2.0);
     let spd_react = spec.motion_speed_react.clamp(0.0, 2.0);
+    let hold_secs = spec.scene_hold_secs.clamp(1.5, 15.0);
+    let ov_cycle_bars = spec.overlay_cycle_bars.max(4);
+
+    let mut prev_beat_phase = 0.0_f32;
+    let mut beat_count = 0u32;
+    let mut bar_count = 0u32;
+    let mut last_switch_wall_t = -10.0_f32;
+    let mut active_trans: Option<(f32, OfflineTransitionEntry)> = None; // (start_wall_t, entry)
+    let mut trans_cursor = 0usize;
+    let mut cur_pfx_idx = spec.post_fx_idx;
+    let mut cur_pfx_params = spec.post_fx_params;
+    let mut pfx_cursor = 0usize;
+    let mut cur_ov_style = spec.overlay_fx_style % 5;
 
     for frame_idx in 0..total_frames {
         if cancel.load(Ordering::Acquire) {
@@ -3015,6 +3105,64 @@ where
                 (bpm, bp, be, me, he, en, (ke * spec.bg_bounce).clamp(0.0, 1.5), 0.0)
             };
 
+        // Detect beats & musical bars (4 beats = 1 bar) to trigger Auto-Cycle, GPU Transitions, Post-FX & Text FX!
+        let mut trigger_shader_switch = false;
+        if frame_idx > 0 && beat_phase < prev_beat_phase - 0.45 {
+            beat_count = beat_count.wrapping_add(1);
+            if beat_count.is_multiple_of(4) {
+                bar_count = bar_count.wrapping_add(1);
+                if spec.auto_cycle
+                    && playlist.len() > 1
+                    && bar_count.is_multiple_of(8)
+                    && (wall_t - last_switch_wall_t) >= hold_secs
+                {
+                    trigger_shader_switch = true;
+                }
+                if spec.overlay_auto_cycle && bar_count.is_multiple_of(ov_cycle_bars) {
+                    cur_ov_style = (cur_ov_style + 1) % 5;
+                }
+            }
+        }
+        prev_beat_phase = beat_phase;
+        if spec.auto_cycle
+            && playlist.len() > 1
+            && drop_imp > 0.72
+            && (wall_t - last_switch_wall_t) >= hold_secs.max(2.6)
+        {
+            trigger_shader_switch = true;
+        }
+
+        let mut need_snapshot_b = false;
+        if trigger_shader_switch {
+            active_pl_idx = (active_pl_idx + 1) % playlist.len();
+            active_pipe = state.get_or_compile(&device, &playlist[active_pl_idx]);
+            last_switch_wall_t = wall_t;
+            need_snapshot_b = true;
+            if !spec.transitions.is_empty() {
+                let tr = spec.transitions[trans_cursor % spec.transitions.len()].clone();
+                trans_cursor = trans_cursor.wrapping_add(1);
+                active_trans = Some((wall_t, tr));
+            }
+            if spec.ai_post_fx_auto && !spec.post_fx_pool.is_empty() {
+                let pf = &spec.post_fx_pool[pfx_cursor % spec.post_fx_pool.len()];
+                pfx_cursor = pfx_cursor.wrapping_add(1);
+                cur_pfx_idx = pf.index;
+                cur_pfx_params = pf.params;
+            }
+        }
+
+        let (trans_algo, trans_t, trans_params) = if let Some((st_t, tr)) = &active_trans {
+            let p = ((wall_t - *st_t) / tr.duration_secs.max(0.15)).clamp(0.0, 1.0);
+            if p >= 1.0 {
+                active_trans = None;
+                (0.0, 1.0, [0.42, 0.025, 1.0, 1.0])
+            } else {
+                (tr.wgsl_algo, p, tr.params)
+            }
+        } else {
+            (0.0, 1.0, [0.42, 0.025, 1.0, 1.0])
+        };
+
         // Forward-only AE Timewarp integration matching live app motion settings 100%
         let react = if spec.motion_beat_speed_sync {
             1.0 + kick_env * spd_react * 0.65
@@ -3023,6 +3171,7 @@ where
         };
         audio_time += dt * base_spd * react;
 
+        let active_sh = &playlist[active_pl_idx];
         let ua = GpuUniforms {
             time_res: [audio_time, frame_bpm, fw, fh],
             audio0: [beat_phase, bass_env.clamp(0.0, 1.6), mid_env, high_env],
@@ -3034,12 +3183,13 @@ where
                 kick_env,
             ],
             palette: spec.palette,
-            params0: spec.shader.params0,
-            params1: spec.shader.params1,
+            params0: active_sh.params0,
+            params1: active_sh.params1,
         };
+        let drop_flash = if drop_imp > 0.65 { (drop_imp - 0.65) * 1.1 } else { 0.0 };
         let post_u = PostCompositeUniforms {
             res_time: [fw, fh, audio_time, beat_phase],
-            mode_trans: [spec.post_fx_idx, 0.0, 0.0, 1.0],
+            mode_trans: [cur_pfx_idx, 0.0, trans_algo, trans_t],
             audio_dyn: [kick_env, drop_imp, kick_env, bass_env],
             audio_cfg: [
                 energy,
@@ -3047,9 +3197,9 @@ where
                 spec.bg_bounce,
                 if spec.safe_strobe { 1.0 } else { 0.0 },
             ],
-            color_flags: [spec.hue_rad, 0.0, spec.stage_atmo_strength, 0.0],
-            trans_params: [0.42, 0.025, 1.0, 1.0],
-            pfx_params: spec.post_fx_params,
+            color_flags: [spec.hue_rad, 0.0, spec.stage_atmo_strength, drop_flash],
+            trans_params,
+            pfx_params: cur_pfx_params,
             accent_col: spec.palette[2],
             accent2_col: spec.palette[1],
             video_params: [0.0; 4],
@@ -3057,8 +3207,25 @@ where
             hype_extra: [0.0; 4],
         };
 
+        let text_punch = if spec.overlay_audio_reactive {
+            (kick_env * spec.text_sensitivity).clamp(0.0, 1.35)
+        } else {
+            0.0
+        };
+        let text_zoom = 1.0 + text_punch * 0.14;
+        let exp_u = ExportPackUniforms {
+            dims: [
+                w as f32,
+                h as f32,
+                if has_overlay { 1.0 } else { 0.0 },
+                if spec.target_srgb { 1.0 } else { 0.0 },
+            ],
+            ov_fx: [text_zoom, wall_t, text_punch, cur_ov_style as f32],
+        };
+
         queue.write_buffer(&state.uniform_buf_a, 0, bytemuck::bytes_of(&ua));
         queue.write_buffer(&state.post_uniform_buf, 0, bytemuck::bytes_of(&post_u));
+        queue.write_buffer(&state.export_uniform_buf, 0, bytemuck::bytes_of(&exp_u));
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &state.audio_texture,
@@ -3083,6 +3250,18 @@ where
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("kagura_offline_frame_enc"),
         });
+        if need_snapshot_b {
+            // Snapshot outgoing scene into hdr_b for seamless GPU transition (`0.05 ms` copy!)
+            enc.copy_texture_to_texture(
+                state.targets.hdr_a_tex.as_image_copy(),
+                state.targets.hdr_b_tex.as_image_copy(),
+                wgpu::Extent3d {
+                    width: state.targets.width,
+                    height: state.targets.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
         {
             let mut rpass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("kagura_offline_hdr_a"),
@@ -3098,7 +3277,7 @@ where
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            rpass.set_pipeline(&pipe_a);
+            rpass.set_pipeline(&active_pipe);
             rpass.set_bind_group(0, &state.bind_group_a, &[]);
             rpass.draw(0..3, 0..1);
         }

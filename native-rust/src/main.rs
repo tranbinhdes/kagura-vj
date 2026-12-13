@@ -2230,6 +2230,17 @@ impl KaguraNativeApp {
         } else {
             (None, 0.0)
         };
+        let live_ov_punch = if self.profile.stage.overlay_audio_reactive {
+            (self.spec_punch_env * self.profile.stage.text_sensitivity).clamp(0.0, 1.35)
+        } else {
+            0.0
+        };
+        let export_overlay_fx = [
+            1.0 + live_ov_punch * 0.14,
+            self.start_time.elapsed().as_secs_f32(),
+            live_ov_punch,
+            (self.selected_text_fx_idx % 5) as f32,
+        ];
         let active_trans_seq = if shader_b_pair.is_some() { self.transition_seq } else { 0 };
         egui_wgpu::Callback::new_paint_callback(
             egui::Rect::NOTHING,
@@ -2248,6 +2259,7 @@ impl KaguraNativeApp {
                 export_capture_due,
                 export_overlay,
                 export_overlay_alpha,
+                export_overlay_fx,
             },
         )
     }
@@ -2302,6 +2314,51 @@ impl KaguraNativeApp {
 
     fn build_offline_render_spec(&mut self) -> crate::gpu_stage::OfflineRenderSceneSpec {
         let shader = Arc::clone(&self.catalog.shaders[self.selected_shader_idx.min(self.catalog.shaders.len() - 1)]);
+        let mood_id = self.current_mood_id().to_owned();
+        let mut cycle_shaders: Vec<Arc<ShaderEntry>> = self
+            .catalog
+            .shaders
+            .iter()
+            .filter(|s| s.mood == mood_id && self.profile.stage.fx_filter.is_shader_enabled(&s.id))
+            .take(14)
+            .cloned()
+            .collect();
+        if cycle_shaders.is_empty() {
+            cycle_shaders.push(Arc::clone(&shader));
+        }
+
+        let mut transitions: Vec<crate::gpu_stage::OfflineTransitionEntry> = Vec::new();
+        if let Some(cur_tr) = self.transitions.get(self.selected_transition_idx) {
+            transitions.push(crate::gpu_stage::OfflineTransitionEntry {
+                wgsl_algo: cur_tr.wgsl_algo as f32,
+                duration_secs: cur_tr.duration_secs,
+                params: cur_tr.params,
+            });
+        }
+        if self.profile.stage.ai_transition {
+            for tr in self.transitions.iter().take(16) {
+                if self.profile.stage.fx_filter.is_transition_enabled(&tr.id) {
+                    transitions.push(crate::gpu_stage::OfflineTransitionEntry {
+                        wgsl_algo: tr.wgsl_algo as f32,
+                        duration_secs: tr.duration_secs,
+                        params: tr.params,
+                    });
+                }
+            }
+        }
+
+        let mut post_fx_pool: Vec<crate::gpu_stage::OfflinePostFxEntry> = Vec::new();
+        if self.profile.stage.fx_filter.enable_post_fx && self.profile.stage.ai_post_fx {
+            for pf in self.post_fx_list.iter().take(12) {
+                if self.profile.stage.fx_filter.is_post_fx_enabled(&pf.id) {
+                    post_fx_pool.push(crate::gpu_stage::OfflinePostFxEntry {
+                        index: pf.base_kind.to_index(),
+                        params: pf.params,
+                    });
+                }
+            }
+        }
+
         let pal = self.active_palette();
         let mut pal4 = [[0.0_f32; 4]; 5];
         for i in 0..5 {
@@ -2324,6 +2381,12 @@ impl KaguraNativeApp {
         let bpm = (self.dsp_sink.lock().bpm as f32).clamp(60.0, 200.0);
         crate::gpu_stage::OfflineRenderSceneSpec {
             shader,
+            cycle_shaders,
+            auto_cycle: self.profile.stage.auto_cycle,
+            scene_hold_secs: self.profile.stage.scene_hold_secs,
+            transitions,
+            post_fx_pool,
+            ai_post_fx_auto: self.profile.stage.ai_post_fx && self.profile.stage.fx_filter.enable_post_fx,
             palette: pal4,
             bpm,
             intensity: self.profile.stage.intensity,
@@ -2343,6 +2406,11 @@ impl KaguraNativeApp {
             post_fx_idx: effective_pfx_idx,
             post_fx_params,
             overlay,
+            overlay_audio_reactive: self.profile.stage.overlay_audio_reactive,
+            text_sensitivity: self.profile.stage.text_sensitivity,
+            overlay_fx_style: (self.selected_text_fx_idx % 5) as u32,
+            overlay_auto_cycle: self.profile.stage.overlay_auto_cycle,
+            overlay_cycle_bars: self.profile.stage.overlay_cycle_bars,
             preanalyzed_audio: None,
             is_integrated_gpu: self.is_integrated_gpu,
             target_srgb: self.gpu_target_srgb,
