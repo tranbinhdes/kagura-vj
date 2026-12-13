@@ -875,6 +875,7 @@ struct KaguraNativeApp {
     stage_fs_sync_frames: u8,
     last_stage_px_size: [u32; 2],
     is_integrated_gpu: bool,
+    gpu_target_srgb: bool,
     gpu_adapter_label: String,
     // Smooth Hysteresis Dynamic Resolution Scaling (DRS) + Tab 1 Filter Cache
     drs_low_fps_since: Option<Instant>,
@@ -898,6 +899,8 @@ struct KaguraNativeApp {
     // Timing, AE Timewarp & 64-Band Drum/Bass Envelope
     start_time: Instant,
     last_frame: Instant,
+    last_visual_tick: Instant,
+    last_visual_frame_id: u64,
     audio_time: f32,
     live_speed_mult: f32,
     fps_smooth: f32,
@@ -946,9 +949,11 @@ impl KaguraNativeApp {
             .unwrap_or(0);
 
         let mut is_integrated_gpu = false;
+        let mut gpu_target_srgb = true;
         let mut gpu_adapter_label = "GPU".to_owned();
         let mut shader_ready = None;
         if let Some(render_state) = &cc.wgpu_render_state {
+            gpu_target_srgb = render_state.target_format.is_srgb();
             // Auto-detect Discrete GPU (NVIDIA Quadro/RTX, AMD RX -> full 1080p Rgba16Float HDR!)
             // vs Integrated GPU (Intel UHD/Iris, AMD Vega -> fast Rgba8Unorm 2x fill-rate + 0.85 scale!)
             let info = render_state.adapter.get_info();
@@ -1203,6 +1208,7 @@ impl KaguraNativeApp {
             stage_fs_sync_frames: 0,
             last_stage_px_size: [1920, 1080],
             is_integrated_gpu,
+            gpu_target_srgb,
             gpu_adapter_label,
             drs_low_fps_since: None,
             drs_high_fps_since: None,
@@ -1220,6 +1226,8 @@ impl KaguraNativeApp {
             capture_whats_new_frames: 0,
             start_time: now,
             last_frame: now,
+            last_visual_tick: now - Duration::from_millis(20),
+            last_visual_frame_id: next_gpu_frame_id(),
             audio_time: 0.0,
             live_speed_mult: 1.0,
             fps_smooth: 60.0,
@@ -1853,7 +1861,11 @@ impl KaguraNativeApp {
             }
         }
         if let Some(sr) = &self.shader_ready {
-            sr.set_transition_active(self.outgoing_shader.is_some() || now < self.prewarm_pause_until);
+            sr.set_transition_active(
+                self.outgoing_shader.is_some()
+                    || now < self.prewarm_pause_until
+                    || self.video_exporter.is_offline_rendering(),
+            );
         }
         self.video_exporter.poll_housekeeping();
 
@@ -2209,7 +2221,6 @@ impl KaguraNativeApp {
             (None, false)
         };
         let (export_overlay, export_overlay_alpha) = if export_tap.is_some()
-            && self.profile.stage.video_export.include_text_logo
             && self.profile.stage.overlay_enabled
             && self.blackout_alpha < 0.98
         {
@@ -2305,7 +2316,7 @@ impl KaguraNativeApp {
             };
             (idx, pfx.params)
         };
-        let overlay = if self.profile.stage.video_export.include_text_logo && self.profile.stage.overlay_enabled {
+        let overlay = if self.profile.stage.overlay_enabled {
             self.ensure_export_overlay()
         } else {
             None
@@ -2321,7 +2332,11 @@ impl KaguraNativeApp {
             } else {
                 0.0
             },
+            bg_release: self.profile.stage.bg_release,
             audio_sensitivity: self.profile.stage.audio_sensitivity,
+            motion_base_speed: self.profile.stage.motion.base_speed,
+            motion_beat_speed_sync: self.profile.stage.motion.beat_speed_sync,
+            motion_speed_react: self.profile.stage.motion.speed_react,
             safe_strobe: self.profile.stage.safe_strobe,
             hue_rad: self.profile.stage.hue_shift.to_radians(),
             stage_atmo_strength: self.profile.stage.stage_atmo_mode.strength(),
@@ -2330,6 +2345,8 @@ impl KaguraNativeApp {
             overlay,
             preanalyzed_audio: None,
             is_integrated_gpu: self.is_integrated_gpu,
+            target_srgb: self.gpu_target_srgb,
+            use_hdr_f16: !self.is_integrated_gpu && !self.profile.stage.adaptive.igpu_mode,
         }
     }
 
@@ -5831,16 +5848,16 @@ impl KaguraNativeApp {
         let ff_install_state = self.video_exporter.ffmpeg_install_state();
         let is_direct_mode = self.profile.stage.video_export.mode == VideoExportMode::OfflineDirect;
 
-        // Full-screen opaque dimming backdrop so underlying controls NEVER bleed through the modal!
+        // Subtle dimming backdrop placed in Order::Middle so the Foreground modal stays 100% bright & crisp!
         let screen_rect = ctx.screen_rect();
         egui::Area::new(egui::Id::new("kagura_video_export_backdrop"))
-            .order(egui::Order::Foreground)
+            .order(egui::Order::Middle)
             .fixed_pos(screen_rect.min)
             .interactable(true)
             .show(ctx, |ui| {
                 ui.allocate_exact_size(screen_rect.size(), egui::Sense::click());
                 ui.painter()
-                    .rect_filled(screen_rect, 0.0, egui::Color32::from_black_alpha(185));
+                    .rect_filled(screen_rect, 0.0, egui::Color32::from_black_alpha(115));
             });
 
         egui::Window::new(tr(lang, "Xuất Video Ngoài", "External Video Export"))
@@ -6082,13 +6099,6 @@ impl KaguraNativeApp {
                                             "",
                                         );
                                     }
-                                    ui.add_space(6.0);
-                                    pro_switch(
-                                        ui,
-                                        &mut self.profile.stage.video_export.include_text_logo,
-                                        tr(lang, "Hiện Chữ & Logo", "Include Text/Logo"),
-                                        "",
-                                    );
                                 });
                                 ui.end_row();
 
@@ -6815,16 +6825,16 @@ impl KaguraNativeApp {
         let lang = self.lang();
         let mut open = self.whats_new_open;
 
-        // Opaque dimming backdrop so underlying controls never bleed through
+        // Subtle dimming backdrop in Order::Middle so the Foreground What's New modal is never darkened!
         let screen_rect = ctx.screen_rect();
         egui::Area::new(egui::Id::new("kagura_whats_new_backdrop"))
-            .order(egui::Order::Foreground)
+            .order(egui::Order::Middle)
             .fixed_pos(screen_rect.min)
             .interactable(true)
             .show(ctx, |ui| {
                 ui.allocate_exact_size(screen_rect.size(), egui::Sense::click());
                 ui.painter()
-                    .rect_filled(screen_rect, 0.0, egui::Color32::from_black_alpha(185));
+                    .rect_filled(screen_rect, 0.0, egui::Color32::from_black_alpha(115));
             });
 
         egui::Window::new(format!(
@@ -7166,21 +7176,39 @@ impl eframe::App for KaguraNativeApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let now = Instant::now();
         let raw_dt = now.duration_since(self.last_frame).as_secs_f32();
-        // Cap single-frame visual time step to 33ms (2 frames) so OS hiccups never cause visible motion teleports!
-        let dt = raw_dt.clamp(0.001, 0.033);
         self.last_frame = now;
-        // Ignore artificial 180ms PNG-save stall right after an automated `--capture-5tabs` screenshot
-        if !(self.audit_capture_dir.is_some() && raw_dt > 0.05) {
-            let inst_fps = (1.0 / dt).clamp(1.0, 240.0);
-            self.fps_smooth += (inst_fps - self.fps_smooth) * 0.14;
-        }
+
+        // Uncapped Maximum FPS mode (no 60 FPS lock!): advance smoothly every frame at max GPU speed,
+        // while keeping dt clamped & jitter-free and only pacing to 30 FPS if explicitly selected or offline-rendering.
+        let throttled_30 = self.profile.stage.adaptive.target_fps == 30 || self.video_exporter.is_offline_rendering();
+        let visual_due = if throttled_30 {
+            now.duration_since(self.last_visual_tick) >= Duration::from_micros(31_500) || self.audit_pure_stage_only
+        } else {
+            true
+        };
 
         let dsp = self.dsp_sink.lock().clone();
-        self.update_envelopes_and_choreography(&dsp, dt, now);
+        let frame_id = if visual_due {
+            let step_dt = if throttled_30 {
+                now.duration_since(self.last_visual_tick).as_secs_f32()
+            } else {
+                raw_dt
+            };
+            let dt = step_dt.clamp(0.0005, 0.033);
+            self.last_visual_tick = now;
+            if !(self.audit_capture_dir.is_some() && step_dt > 0.05) {
+                let inst_fps = (1.0 / step_dt.max(0.0005)).clamp(1.0, 1000.0);
+                self.fps_smooth += (inst_fps - self.fps_smooth) * 0.10;
+            }
+            self.update_envelopes_and_choreography(&dsp, dt, now);
+            let next_id = next_gpu_frame_id();
+            self.last_visual_frame_id = next_id;
+            next_id
+        } else {
+            self.video_exporter.poll_housekeeping();
+            self.last_visual_frame_id
+        };
         self.handle_global_hotkeys(ctx, now, false);
-
-        // Unique frame token so Dual-FBO renders ONCE per frame across both Control Preview & Stage Output!
-        let frame_id = next_gpu_frame_id();
 
         if self.audit_pure_stage_only {
             egui::CentralPanel::default()
@@ -7295,23 +7323,20 @@ impl eframe::App for KaguraNativeApp {
                         self.last_stage_px_size = [px_w, px_h];
                         self.paint_complete_stage_surface(ui, rect, &dsp, frame_id, [px_w, px_h], now);
                     });
-                // Exact frame-budget pacing (with Win32 1ms timer resolution -> rock-solid 60.0 FPS without 31.25ms timer snaps!)
-                let target_dur = if self.profile.stage.adaptive.target_fps == 30 {
-                    Duration::from_micros(33_333)
+                if self.profile.stage.adaptive.target_fps == 30 || self.video_exporter.is_offline_rendering() {
+                    vctx.request_repaint_after(Duration::from_micros(33_333).saturating_sub(now.elapsed()));
                 } else {
-                    Duration::from_micros(16_667)
-                };
-                vctx.request_repaint_after(target_dur.saturating_sub(now.elapsed()));
+                    vctx.request_repaint();
+                }
             });
         }
 
-        // Exact frame-budget pacing (with vsync: false + Win32 timeBeginPeriod(1) -> zero 32 FPS timer drops!)
-        let ctrl_target = if self.profile.stage.adaptive.target_fps == 30 {
-            Duration::from_micros(33_333)
+        // Uncapped Max FPS by default; only pace to 30 FPS when user selects 30 FPS or offline export is running!
+        if self.profile.stage.adaptive.target_fps == 30 || self.video_exporter.is_offline_rendering() {
+            ctx.request_repaint_after(Duration::from_micros(33_333).saturating_sub(now.elapsed()));
         } else {
-            Duration::from_micros(16_667)
-        };
-        ctx.request_repaint_after(ctrl_target.saturating_sub(now.elapsed()));
+            ctx.request_repaint();
+        }
     }
 }
 

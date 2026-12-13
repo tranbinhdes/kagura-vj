@@ -1586,6 +1586,7 @@ fn preanalyze_audio_for_offline_render(
     audio_path: &Path,
     fps: u32,
     sensitivity: f32,
+    bg_release: f32,
 ) -> Result<(Vec<crate::gpu_stage::OfflineAudioFrameData>, u32), String> {
     let (mono, sr, dur_secs) = crate::mixset_player::decode_audio_file_mono(audio_path)?;
     if mono.is_empty() {
@@ -1593,15 +1594,20 @@ fn preanalyze_audio_for_offline_render(
     }
     let mut dsp = crate::audio_dsp::DspProcessor::new(sr, crate::audio_dsp::AudioMode::Loopback);
     let dt = 1.0_f64 / f64::from(fps.max(1));
+    let dt_f = dt as f32;
     let samples_per_frame = ((sr as f64) * dt).round().max(1.0) as usize;
     let total_frames = ((dur_secs as f64) * f64::from(fps.max(1))).ceil().max(f64::from(fps.max(1))) as u64;
     let exact_secs = dur_secs.ceil().max(1.0) as u32;
     let sens = sensitivity.clamp(0.1, 2.0);
     let spec_gain = (0.45 + 0.55 * sens).clamp(0.5, 1.55);
+    let rel_tau = (0.045 + bg_release.clamp(0.15, 1.20) * 0.145).clamp(0.055, 0.220);
 
     let mut out = Vec::with_capacity(total_frames as usize);
     let mut cursor = 0usize;
     let mut chunk_buf = Vec::with_capacity(samples_per_frame);
+    let mut punch_env = 0.0_f32;
+    let mut bass_env = 0.0_f32;
+
     for frame_idx in 0..total_frames {
         chunk_buf.clear();
         for _ in 0..samples_per_frame {
@@ -1615,6 +1621,31 @@ fn preanalyze_audio_for_offline_render(
         let now = (frame_idx as f64) * dt;
         dsp.push_samples(&chunk_buf);
         let fr = dsp.process(now, dt);
+
+        // Apply the exact same Trapcode Sound Keys attack/release smoothing envelopes as the live app!
+        let target_punch = (fr.beat_pulse.max(fr.kick * 0.88) * sens).clamp(0.0, 1.45);
+        let p_tau = if target_punch >= punch_env { 0.0028 } else { rel_tau };
+        punch_env += (target_punch - punch_env) * (1.0 - (-dt_f / p_tau).exp());
+        if punch_env < 0.003 {
+            punch_env = 0.0;
+        }
+
+        let mut s_low = 0.0_f32;
+        for i in 0..16 {
+            s_low += fr.spectrum64.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+        }
+        let sub_body = (0.52 * fr.sub + 0.34 * fr.bass + 0.14 * (s_low / 16.0)).clamp(0.0, 1.0);
+        let target_bass = (sub_body * sens).clamp(0.0, 1.40);
+        let b_tau = if target_bass >= bass_env {
+            0.008
+        } else {
+            (rel_tau * 1.25).min(0.26)
+        };
+        bass_env += (target_bass - bass_env) * (1.0 - (-dt_f / b_tau).exp());
+        if bass_env < 0.003 {
+            bass_env = 0.0;
+        }
+
         let mut audio_bytes = [0u8; 128];
         for i in 0..64 {
             audio_bytes[i] = ((fr.spectrum64.get(i).copied().unwrap_or(0.0) * spec_gain).clamp(0.0, 1.0) * 255.0) as u8;
@@ -1623,11 +1654,11 @@ fn preanalyze_audio_for_offline_render(
         }
         out.push(crate::gpu_stage::OfflineAudioFrameData {
             beat_phase: fr.beat_phase as f32,
-            bass: (fr.bass * sens).clamp(0.0, 1.6),
+            bass: bass_env,
             mid: ((0.40 * fr.low_mid + 0.60 * fr.mid) * sens).clamp(0.0, 1.4),
             high: ((0.55 * fr.presence + 0.45 * fr.air) * sens).clamp(0.0, 1.4),
             energy: (fr.energy * sens).clamp(0.0, 1.35),
-            punch: (fr.beat_pulse * sens).clamp(0.0, 1.6),
+            punch: punch_env,
             drop_impulse: fr.drop_impulse,
             bpm: fr.bpm as f32,
             audio_bytes,
@@ -1660,7 +1691,8 @@ fn run_offline_direct_worker(
 
     // Pre-analyze the ENTIRE music track so the exported video reacts to every beat until the track ends!
     if let Some(audio_p) = offline_audio_path {
-        let (frames, audio_secs) = preanalyze_audio_for_offline_render(audio_p, fps, job.audio_sensitivity)?;
+        let (frames, audio_secs) =
+            preanalyze_audio_for_offline_render(audio_p, fps, job.audio_sensitivity, job.bg_release)?;
         total_frames = frames.len() as u64;
         effective_secs = audio_secs;
         job.preanalyzed_audio = Some(frames);

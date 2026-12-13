@@ -2303,8 +2303,11 @@ impl KaguraGpuState {
                         let _ = nice(10);
                     }
                 }
-                let mut seen = HashSet::with_capacity(280);
-                let mut bg_iter = shaders.into_iter();
+                let mut seen = HashSet::with_capacity(64);
+                // Only prewarm the first 10 shaders (active shader + top shaders of active Mood) gently
+                // so Vulkan/DX12 PSO compilation NEVER causes periodic micro-stutters during live 60 FPS playback!
+                // All other shaders compile on-demand asynchronously via `rx` when requested.
+                let mut bg_iter = shaders.into_iter().take(10);
                 loop {
                     // Always drain urgent on-demand shader requests FIRST with 0ms delay!
                     while let Ok(urgent) = rx.try_recv() {
@@ -2317,10 +2320,9 @@ impl KaguraGpuState {
                         }
                     }
 
-                    // Pause idle background compilation during active visual transitions so DX12/Vulkan
-                    // PSO creation NEVER contends with live 60 FPS transition frames!
+                    // Pause idle background compilation during active visual transitions or offline export
                     if transition_active.load(Ordering::Relaxed) {
-                        thread::sleep(std::time::Duration::from_millis(12));
+                        thread::sleep(std::time::Duration::from_millis(25));
                         continue;
                     }
 
@@ -2332,8 +2334,8 @@ impl KaguraGpuState {
                         let compiled =
                             compile_single_shader_pipeline(&device, &pl, &vert, hdr_fmt, &key, &sh.fragment_source);
                         pipes.lock().insert(key, compiled);
-                        // Calm 140ms idle pacing at below-normal priority so GPU driver PSO thread never causes micro-stutters!
-                        thread::sleep(std::time::Duration::from_millis(140));
+                        // Gentle 350ms idle spacing at below-normal priority so Vulkan/DX12 never hitches live frames!
+                        thread::sleep(std::time::Duration::from_millis(350));
                     } else {
                         // All 268 background shaders are prewarmed; sleep waiting for any future urgent requests
                         match rx.recv() {
@@ -2845,7 +2847,11 @@ pub struct OfflineRenderSceneSpec {
     pub bpm: f32,
     pub intensity: f32,
     pub bg_bounce: f32,
+    pub bg_release: f32,
     pub audio_sensitivity: f32,
+    pub motion_base_speed: f32,
+    pub motion_beat_speed_sync: bool,
+    pub motion_speed_react: f32,
     pub safe_strobe: bool,
     pub hue_rad: f32,
     pub stage_atmo_strength: f32,
@@ -2854,6 +2860,8 @@ pub struct OfflineRenderSceneSpec {
     pub overlay: Option<Arc<ExportOverlayImage>>,
     pub preanalyzed_audio: Option<Vec<OfflineAudioFrameData>>,
     pub is_integrated_gpu: bool,
+    pub target_srgb: bool,
+    pub use_hdr_f16: bool,
 }
 
 /// Renders `total_frames` directly on a dedicated headless GPU device into tightly packed BT.709 NV12
@@ -2887,7 +2895,12 @@ where
     let (device, queue) = pollster_block_on_opt(adapter.request_device(&wgpu::DeviceDescriptor::default(), None))
         .map_err(|e| format!("Không khởi tạo được GPU device offline: {e}"))?;
 
-    let mut state = KaguraGpuState::new_with_hdr(&device, wgpu::TextureFormat::Rgba8Unorm, false);
+    let target_fmt = if spec.target_srgb {
+        wgpu::TextureFormat::Rgba8UnormSrgb
+    } else {
+        wgpu::TextureFormat::Rgba8Unorm
+    };
+    let mut state = KaguraGpuState::new_with_hdr(&device, target_fmt, spec.use_hdr_f16);
     // Smart FBO budget: keep heavy fragment shaders fast on iGPU while outputting crisp 1080p/2K/4K NV12!
     let (fbo_w, fbo_h) = if spec.is_integrated_gpu {
         (w.min(1280), h.min(720))
@@ -2928,7 +2941,12 @@ where
 
     let mut ring = ExportReadbackRing::create(&device, w, h);
     let exp_u = ExportPackUniforms {
-        dims: [w as f32, h as f32, if has_overlay { 1.0 } else { 0.0 }, 0.0],
+        dims: [
+            w as f32,
+            h as f32,
+            if has_overlay { 1.0 } else { 0.0 },
+            if spec.target_srgb { 1.0 } else { 0.0 },
+        ],
     };
     queue.write_buffer(&state.export_uniform_buf, 0, bytemuck::bytes_of(&exp_u));
 
@@ -2945,12 +2963,15 @@ where
     // 2-slot pipelined double-buffered readback: GPU renders frame N while CPU writes frame N-1 to ffmpeg!
     let mut in_flight_slot: Option<(usize, u64)> = None;
     let mut audio_bytes = [0u8; 128];
+    let mut audio_time = 0.0_f32;
+    let base_spd = spec.motion_base_speed.clamp(0.25, 2.0);
+    let spd_react = spec.motion_speed_react.clamp(0.0, 2.0);
 
     for frame_idx in 0..total_frames {
         if cancel.load(Ordering::Acquire) {
             break;
         }
-        let t = (frame_idx as f32) * dt;
+        let wall_t = (frame_idx as f32) * dt;
         let (frame_bpm, beat_phase, bass_env, mid_env, high_env, energy, kick_env, drop_imp) =
             if let Some(track_frames) = &spec.preanalyzed_audio {
                 if !track_frames.is_empty() {
@@ -2971,7 +2992,7 @@ where
                 }
             } else {
                 // Simple automatic BPM-locked beat animation when no music file is selected
-                let beat_total = t * (bpm / 60.0);
+                let beat_total = wall_t * (bpm / 60.0);
                 let bp = beat_total.fract();
                 let ke = (-bp * 7.5).exp();
                 let be = (0.35 + 0.65 * ke) * spec.bg_bounce.clamp(0.0, 1.5);
@@ -2983,9 +3004,9 @@ where
                     let wave = if fi < 0.22 {
                         ke * (1.0 - fi * 2.2)
                     } else if fi < 0.65 {
-                        me * (0.6 + 0.4 * ((fi * 14.0 - t * 3.5).sin().abs()))
+                        me * (0.6 + 0.4 * ((fi * 14.0 - wall_t * 3.5).sin().abs()))
                     } else {
-                        he * (0.5 + 0.5 * ((fi * 22.0 + t * 5.0).cos().abs()))
+                        he * (0.5 + 0.5 * ((fi * 22.0 + wall_t * 5.0).cos().abs()))
                     };
                     let v = (wave.clamp(0.0, 1.0) * 255.0) as u8;
                     audio_bytes[i] = v;
@@ -2994,8 +3015,16 @@ where
                 (bpm, bp, be, me, he, en, (ke * spec.bg_bounce).clamp(0.0, 1.5), 0.0)
             };
 
+        // Forward-only AE Timewarp integration matching live app motion settings 100%
+        let react = if spec.motion_beat_speed_sync {
+            1.0 + kick_env * spd_react * 0.65
+        } else {
+            1.0
+        };
+        audio_time += dt * base_spd * react;
+
         let ua = GpuUniforms {
-            time_res: [t, frame_bpm, fw, fh],
+            time_res: [audio_time, frame_bpm, fw, fh],
             audio0: [beat_phase, bass_env.clamp(0.0, 1.6), mid_env, high_env],
             audio1: [energy, kick_env.clamp(0.0, 1.6), drop_imp, spec.intensity],
             flags: [
@@ -3009,7 +3038,7 @@ where
             params1: spec.shader.params1,
         };
         let post_u = PostCompositeUniforms {
-            res_time: [fw, fh, t, beat_phase],
+            res_time: [fw, fh, audio_time, beat_phase],
             mode_trans: [spec.post_fx_idx, 0.0, 0.0, 1.0],
             audio_dyn: [kick_env, drop_imp, kick_env, bass_env],
             audio_cfg: [
