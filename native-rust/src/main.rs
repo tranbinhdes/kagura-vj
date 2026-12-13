@@ -2326,6 +2326,31 @@ impl KaguraNativeApp {
         if cycle_shaders.is_empty() {
             cycle_shaders.push(Arc::clone(&shader));
         }
+        let all_enabled_shaders: Vec<Arc<ShaderEntry>> = self
+            .catalog
+            .shaders
+            .iter()
+            .filter(|s| self.profile.stage.fx_filter.is_shader_enabled(&s.id))
+            .cloned()
+            .collect();
+        let palette_table: Vec<(String, [[f32; 4]; 5])> = self
+            .catalog
+            .palettes
+            .iter()
+            .map(|p| {
+                let mut c4 = [[0.0_f32; 4]; 5];
+                for i in 0..5 {
+                    c4[i] = [p.colors[i][0], p.colors[i][1], p.colors[i][2], 1.0];
+                }
+                (p.id.clone(), c4)
+            })
+            .collect();
+        let post_fx_by_id: Vec<(String, f32, [f32; 4])> = self
+            .post_fx_list
+            .iter()
+            .filter(|pf| self.profile.stage.fx_filter.is_post_fx_enabled(&pf.id))
+            .map(|pf| (pf.id.clone(), pf.base_kind.to_index(), pf.params))
+            .collect();
 
         let mut transitions: Vec<crate::gpu_stage::OfflineTransitionEntry> = Vec::new();
         if let Some(cur_tr) = self.transitions.get(self.selected_transition_idx) {
@@ -2400,15 +2425,20 @@ impl KaguraNativeApp {
         crate::gpu_stage::OfflineRenderSceneSpec {
             shader,
             cycle_shaders,
+            all_enabled_shaders,
+            ai_auto_copilot: self.profile.ai_config.auto_co_pilot,
+            ai_profile: self.profile.ai_config.profile,
             auto_cycle: self.profile.stage.auto_cycle,
             scene_hold_secs: self.profile.stage.scene_hold_secs,
             transitions,
             post_fx_pool,
+            post_fx_by_id,
             ai_post_fx_auto: self.profile.stage.ai_post_fx && self.profile.stage.fx_filter.enable_post_fx,
             hype_enabled,
             hype_pool,
             active_hype_flags,
             palette: pal4,
+            palette_table,
             bpm,
             intensity: self.profile.stage.intensity,
             bg_bounce: if self.profile.stage.fx_filter.enable_beat_bounce {

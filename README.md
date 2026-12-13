@@ -1,14 +1,14 @@
-# KAGURA VJ v3.4.5 — 100% Pure Rust GPU Visual Performance Engine
+# KAGURA VJ v3.4.6 — 100% Pure Rust GPU Visual Performance Engine
 
 **Created by Trần Bình** · *Zero WebView2 · Zero Browser Overhead · Uncapped Max FPS Native `wgpu` (DX12 / Metal / Vulkan)*
 
-![KAGURA VJ v3.4.5 Control Deck](docs/images/kagura-v3-control-scenes.png)
+![KAGURA VJ v3.4.6 Control Deck](docs/images/kagura-v3-control-scenes.png)
 
-> **KAGURA VJ v3.4.5** là phần mềm trình diễn thị giác sân khấu (DJ / VJ Live Visual Engine) viết **100% bằng Rust thuần (`eframe` + `wgpu` + `cpal` + `rustfft` + `symphonia`)**, loại bỏ hoàn toàn WebView2 / Electron / Node.js để đạt FPS cực cao (Uncapped Max FPS trên GPU rời, 60 FPS mượt mà trên iGPU) trên **Windows · macOS Universal (Apple Silicon + Intel) · Linux (Wayland/X11)**.
+> **KAGURA VJ v3.4.6** là phần mềm trình diễn thị giác sân khấu (DJ / VJ Live Visual Engine) viết **100% bằng Rust thuần (`eframe` + `wgpu` + `cpal` + `rustfft` + `symphonia`)**, loại bỏ hoàn toàn WebView2 / Electron / Node.js để đạt FPS cực cao (Uncapped Max FPS trên GPU rời, 60 FPS mượt mà trên iGPU) trên **Windows · macOS Universal (Apple Silicon + Intel) · Linux (Wayland/X11)**.
 
 ---
 
-## Điểm nổi bật mới trong v3.4.5
+## Điểm nổi bật mới trong v3.4.6
 
 - **Xuất Video Trực Tiếp Offline 60 FPS (GPU NV12 + Tăng tốc phần cứng)**:
   - Nhập trực tiếp thời lượng (**Phút / Giây**, VD: `10p`, `30p`) để render thẳng trên luồng GPU nền (**0 rớt khung, 60.000 FPS tuyệt đối**, bật **Siêu tốc Loop BPM** giúp xuất video 10 phút chỉ trong ~20 giây).
@@ -27,11 +27,11 @@
 
 ---
 
-## Ảnh Thực Tế v3.4.5
+## Ảnh Thực Tế v3.4.6
 
-| Bảng Cập Nhật v3.4.5 (Studio Modal) | Tab Chữ & Logo (339 FPS Uncapped) |
+| Bảng Cập Nhật v3.4.6 (Studio Modal) | Tab Chữ & Logo (339 FPS Uncapped) |
 | :---: | :---: |
-| ![KAGURA VJ v3.4.5 What's New](docs/images/kagura-v34-whats-new.png) | ![KAGURA VJ v3.4.5 Overlay Tab](docs/images/kagura-v34-overlay-tab.png) |
+| ![KAGURA VJ v3.4.6 What's New](docs/images/kagura-v34-whats-new.png) | ![KAGURA VJ v3.4.6 Overlay Tab](docs/images/kagura-v34-overlay-tab.png) |
 
 | Sân khấu Pure Typography (`F11`) | Cảnh Nhân Vật Anime Zen | Cảnh Nhân Vật Anime Dark |
 | :---: | :---: | :---: |
@@ -39,17 +39,17 @@
 
 ---
 
-## Tải & Cài Đặt (v3.4.5)
+## Tải & Cài Đặt (v3.4.6)
 
-Tải trực tiếp tại trang **[GitHub Releases v3.4.5](https://github.com/tranbinhdes/kagura-vj/releases/tag/v3.4.5)**:
+Tải trực tiếp tại trang **[GitHub Releases v3.4.6](https://github.com/tranbinhdes/kagura-vj/releases/tag/v3.4.6)**:
 
 | Hệ điều hành | Gói cài đặt | Mô tả |
 | :--- | :--- | :--- |
-| **Windows 10/11 (x64)** | `KAGURA-VJ-Native-v3.4.5-Windows-Setup.exe` | **Khuyên dùng** — Trình cài đặt chuẩn (`~45.8 MB`), tích hợp sẵn **FFmpeg 100% Offline** + Embedded Neural AI |
-| **Windows 10/11 (x64)** | `KAGURA-VJ-Native-v3.4.5-Windows-Setup-Full-Local-AI.exe` | Trình cài đặt đầy đủ kèm **FFmpeg Offline** + Local Ollama AI (`qwen2.5:3b`) |
-| **Windows 10/11 (x64)** | `KAGURA-VJ-Native-v3.4.5-Portable.exe` | Bản Portable chạy ngay (`~18.8 MB`, có nút **Tự cài FFmpeg 1 chạm** bên trong) |
-| **macOS (Universal M1–M4 + Intel)** | `KAGURA-VJ-v3.4.5-macOS-Universal.tar.gz` | Native Metal + CoreAudio `.app` Bundle (có icon `.icns`, ad-hoc codesign, hỗ trợ `Cmd+Ctrl+F` & BlackHole 2ch) |
-| **Linux (x86_64 · Wayland / X11)** | `KAGURA-VJ-v3.4.5-Linux-x86_64.tar.gz` | Native Vulkan + ALSA/PipeWire/PulseAudio `.monitor` (không cần WebKitGTK, có `.desktop` + icon) |
+| **Windows 10/11 (x64)** | `KAGURA-VJ-Native-v3.4.6-Windows-Setup.exe` | **Khuyên dùng** — Trình cài đặt chuẩn (`~45.8 MB`), tích hợp sẵn **FFmpeg 100% Offline** + Embedded Neural AI |
+| **Windows 10/11 (x64)** | `KAGURA-VJ-Native-v3.4.6-Windows-Setup-Full-Local-AI.exe` | Trình cài đặt đầy đủ kèm **FFmpeg Offline** + Local Ollama AI (`qwen2.5:3b`) |
+| **Windows 10/11 (x64)** | `KAGURA-VJ-Native-v3.4.6-Portable.exe` | Bản Portable chạy ngay (`~18.8 MB`, có nút **Tự cài FFmpeg 1 chạm** bên trong) |
+| **macOS (Universal M1–M4 + Intel)** | `KAGURA-VJ-v3.4.6-macOS-Universal.tar.gz` | Native Metal + CoreAudio `.app` Bundle (có icon `.icns`, ad-hoc codesign, hỗ trợ `Cmd+Ctrl+F` & BlackHole 2ch) |
+| **Linux (x86_64 · Wayland / X11)** | `KAGURA-VJ-v3.4.6-Linux-x86_64.tar.gz` | Native Vulkan + ALSA/PipeWire/PulseAudio `.monitor` (không cần WebKitGTK, có `.desktop` + icon) |
 
 ### Cài đặt nhanh trên macOS & Linux từ mã nguồn
 

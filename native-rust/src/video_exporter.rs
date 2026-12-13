@@ -1582,11 +1582,16 @@ fn mux_video_and_audio(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn preanalyze_audio_for_offline_render(
     audio_path: &Path,
     fps: u32,
     sensitivity: f32,
     bg_release: f32,
+    ai_auto_copilot: bool,
+    ai_profile: crate::audio_dsp::AiGenreProfile,
+    initial_shader_id: &str,
+    scene_hold_secs: f32,
 ) -> Result<(Vec<crate::gpu_stage::OfflineAudioFrameData>, u32), String> {
     let (mono, sr, dur_secs) = crate::mixset_player::decode_audio_file_mono(audio_path)?;
     if mono.is_empty() {
@@ -1607,6 +1612,15 @@ fn preanalyze_audio_for_offline_render(
     let mut chunk_buf = Vec::with_capacity(samples_per_frame);
     let mut punch_env = 0.0_f32;
     let mut bass_env = 0.0_f32;
+
+    // Embedded Neural Local AI choreography tracker across the entire music track (< 3ms total!)
+    let mut prev_bp = 0.0_f32;
+    let mut beats = 0u32;
+    let mut bars = 0u32;
+    let mut last_ai_secs = -10.0_f32;
+    let mut cur_shader = initial_shader_id.to_owned();
+    let mut ai_seed = 1usize;
+    let hold = scene_hold_secs.clamp(2.0, 15.0);
 
     for frame_idx in 0..total_frames {
         chunk_buf.clear();
@@ -1646,6 +1660,45 @@ fn preanalyze_audio_for_offline_render(
             bass_env = 0.0;
         }
 
+        let mut ai_cue = None;
+        let bp = fr.beat_phase as f32;
+        let mut is_8bar_cue = false;
+        if frame_idx > 0 && bp < prev_bp - 0.45 {
+            beats = beats.wrapping_add(1);
+            if beats.is_multiple_of(4) {
+                bars = bars.wrapping_add(1);
+                if bars.is_multiple_of(8) {
+                    is_8bar_cue = true;
+                }
+            }
+        }
+        prev_bp = bp;
+
+        if ai_auto_copilot {
+            let now_f = now as f32;
+            let is_drop = fr.drop_impulse > 0.72 || matches!(fr.song_section, crate::audio_dsp::SongSection::Drop);
+            if (is_8bar_cue || is_drop) && (now_f - last_ai_secs) >= hold {
+                let dec = crate::embedded_ai::infer_embedded_scene(
+                    &fr,
+                    ai_profile,
+                    &cur_shader,
+                    ai_seed,
+                    true,
+                    Instant::now(),
+                );
+                ai_seed = ai_seed.wrapping_add(1);
+                last_ai_secs = now_f;
+                cur_shader = dec.shader_id.clone();
+                ai_cue = Some(crate::gpu_stage::OfflineAiCue {
+                    mood_id: format!("{:?}", dec.mood).to_lowercase(),
+                    shader_id: dec.shader_id,
+                    palette_id: dec.palette_id,
+                    post_fx_mode: dec.post_fx_mode,
+                    is_drop,
+                });
+            }
+        }
+
         let mut audio_bytes = [0u8; 128];
         for i in 0..64 {
             audio_bytes[i] = ((fr.spectrum64.get(i).copied().unwrap_or(0.0) * spec_gain).clamp(0.0, 1.0) * 255.0) as u8;
@@ -1653,7 +1706,7 @@ fn preanalyze_audio_for_offline_render(
                 ((fr.peak_hold64.get(i).copied().unwrap_or(0.0) * spec_gain).clamp(0.0, 1.0) * 255.0) as u8;
         }
         out.push(crate::gpu_stage::OfflineAudioFrameData {
-            beat_phase: fr.beat_phase as f32,
+            beat_phase: bp,
             bass: bass_env,
             mid: ((0.40 * fr.low_mid + 0.60 * fr.mid) * sens).clamp(0.0, 1.4),
             high: ((0.55 * fr.presence + 0.45 * fr.air) * sens).clamp(0.0, 1.4),
@@ -1662,6 +1715,7 @@ fn preanalyze_audio_for_offline_render(
             drop_impulse: fr.drop_impulse,
             bpm: fr.bpm as f32,
             audio_bytes,
+            ai_cue,
         });
     }
     Ok((out, exact_secs))
@@ -1689,10 +1743,18 @@ fn run_offline_direct_worker(
     let mut total_frames = u64::from(loop_secs) * u64::from(fps);
     let mut effective_secs = target_secs;
 
-    // Pre-analyze the ENTIRE music track so the exported video reacts to every beat until the track ends!
+    // Pre-analyze the ENTIRE music track (+ Embedded Neural Local AI cues) so the exported video matches live 100%!
     if let Some(audio_p) = offline_audio_path {
-        let (frames, audio_secs) =
-            preanalyze_audio_for_offline_render(audio_p, fps, job.audio_sensitivity, job.bg_release)?;
+        let (frames, audio_secs) = preanalyze_audio_for_offline_render(
+            audio_p,
+            fps,
+            job.audio_sensitivity,
+            job.bg_release,
+            job.ai_auto_copilot,
+            job.ai_profile,
+            &job.shader.id,
+            job.scene_hold_secs,
+        )?;
         total_frames = frames.len() as u64;
         effective_secs = audio_secs;
         job.preanalyzed_audio = Some(frames);

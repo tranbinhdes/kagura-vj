@@ -2869,8 +2869,18 @@ impl egui_wgpu::CallbackTrait for StagePaintCallback {
     }
 }
 
+/// AI choreography decision emitted by the Embedded Neural Local AI Director at musical bar/Drop cues.
+#[derive(Clone)]
+pub struct OfflineAiCue {
+    pub mood_id: String,
+    pub shader_id: String,
+    pub palette_id: String,
+    pub post_fx_mode: String,
+    pub is_drop: bool,
+}
+
 /// Pre-analyzed per-frame audio telemetry from a user-selected music track (MP3/WAV/FLAC/OGG/M4A)
-/// so offline GPU export reacts to every real kick, bass, drop, and 64-band spectrum peak!
+/// so offline GPU export reacts to every real kick, bass, drop, 64-band spectrum peak, and Local AI cues!
 #[derive(Clone)]
 pub struct OfflineAudioFrameData {
     pub beat_phase: f32,
@@ -2882,6 +2892,7 @@ pub struct OfflineAudioFrameData {
     pub drop_impulse: f32,
     pub bpm: f32,
     pub audio_bytes: [u8; 128],
+    pub ai_cue: Option<OfflineAiCue>,
 }
 
 /// Pre-packed transition choice for offline choreography (matches the user's selected or AI transitions).
@@ -2904,10 +2915,15 @@ pub struct OfflinePostFxEntry {
 pub struct OfflineRenderSceneSpec {
     pub shader: Arc<ShaderEntry>,
     pub cycle_shaders: Vec<Arc<ShaderEntry>>,
+    /// All FX-filter-enabled shaders across all 6 moods so Local AI can freely direct Mood & Shader changes!
+    pub all_enabled_shaders: Vec<Arc<ShaderEntry>>,
+    pub ai_auto_copilot: bool,
+    pub ai_profile: crate::audio_dsp::AiGenreProfile,
     pub auto_cycle: bool,
     pub scene_hold_secs: f32,
     pub transitions: Vec<OfflineTransitionEntry>,
     pub post_fx_pool: Vec<OfflinePostFxEntry>,
+    pub post_fx_by_id: Vec<(String, f32, [f32; 4])>,
     pub ai_post_fx_auto: bool,
     pub hype_enabled: bool,
     /// `(gpu_effect_id, duration_secs)` of enabled pure-GPU HDR Hype shaders (respects FX Filter).
@@ -2915,6 +2931,7 @@ pub struct OfflineRenderSceneSpec {
     /// Persistent toggle Hype flags (`CinemaFreeze=1, DomainDarken=2, RaveSiren=4, Encore=8`) currently active in app.
     pub active_hype_flags: u32,
     pub palette: [[f32; 4]; 5],
+    pub palette_table: Vec<(String, [[f32; 4]; 5])>,
     pub bpm: f32,
     pub intensity: f32,
     pub bg_bounce: f32,
@@ -2999,7 +3016,10 @@ where
         }
     }
     let mut active_pl_idx = 0usize;
-    let mut active_pipe = state.get_or_compile(&device, &playlist[0]);
+    let mut active_shader = Arc::clone(&playlist[0]);
+    let mut active_pipe = state.get_or_compile(&device, &active_shader);
+    let mut cur_palette = spec.palette;
+    let mut recent_shader_ids: Vec<String> = vec![active_shader.id.clone()];
 
     let has_overlay = if let Some(ov) = &spec.overlay {
         if ov.width == 1280 && ov.height == 720 {
@@ -3070,7 +3090,7 @@ where
             break;
         }
         let wall_t = (frame_idx as f32) * dt;
-        let (frame_bpm, beat_phase, bass_env, mid_env, high_env, energy, kick_env, drop_imp) =
+        let (frame_bpm, beat_phase, bass_env, mid_env, high_env, energy, kick_env, drop_imp, ai_cue_opt) =
             if let Some(track_frames) = &spec.preanalyzed_audio {
                 if !track_frames.is_empty() {
                     let f = &track_frames[(frame_idx as usize) % track_frames.len()];
@@ -3084,9 +3104,10 @@ where
                         f.energy,
                         (f.punch * spec.bg_bounce).clamp(0.0, 1.6),
                         f.drop_impulse,
+                        f.ai_cue.as_ref(),
                     )
                 } else {
-                    (bpm, 0.0, 0.35, 0.35, 0.3, 0.5, 0.35, 0.0)
+                    (bpm, 0.0, 0.35, 0.35, 0.3, 0.5, 0.35, 0.0, None)
                 }
             } else {
                 // Simple automatic BPM-locked beat animation when no music file is selected
@@ -3110,21 +3131,60 @@ where
                     audio_bytes[i] = v;
                     audio_bytes[64 + i] = v.saturating_add(18);
                 }
-                (bpm, bp, be, me, he, en, (ke * spec.bg_bounce).clamp(0.0, 1.5), 0.0)
+                (bpm, bp, be, me, he, en, (ke * spec.bg_bounce).clamp(0.0, 1.5), 0.0, None)
             };
 
-        // Detect beats & musical bars (4 beats = 1 bar) to trigger Auto-Cycle, GPU Transitions, Post-FX & Text FX!
+        // Detect beats & musical bars (4 beats = 1 bar) to trigger Local AI Director, Auto-Cycle, Transitions & Hype!
         let mut trigger_shader_switch = false;
+        let mut applied_ai_cue: Option<OfflineAiCue> = None;
+        if let Some(cue) = ai_cue_opt {
+            if spec.ai_auto_copilot && (wall_t - last_switch_wall_t) >= hold_secs {
+                applied_ai_cue = Some(cue.clone());
+            }
+        }
         if frame_idx > 0 && beat_phase < prev_beat_phase - 0.45 {
             beat_count = beat_count.wrapping_add(1);
             if beat_count.is_multiple_of(4) {
                 bar_count = bar_count.wrapping_add(1);
-                if spec.auto_cycle
-                    && playlist.len() > 1
-                    && bar_count.is_multiple_of(8)
+                if applied_ai_cue.is_none()
+                    && (spec.auto_cycle || spec.ai_auto_copilot)
                     && (wall_t - last_switch_wall_t) >= hold_secs
+                    && bar_count.is_multiple_of(8)
                 {
-                    trigger_shader_switch = true;
+                    if spec.ai_auto_copilot && spec.preanalyzed_audio.is_none() {
+                        // Synthetic BPM mode with Local AI enabled: invoke Embedded Neural MLP directly!
+                        let syn_dsp = crate::audio_dsp::DspFrame {
+                            bpm: f64::from(frame_bpm),
+                            beat_phase: f64::from(beat_phase),
+                            bass: bass_env,
+                            mid: mid_env,
+                            energy,
+                            beat_pulse: kick_env,
+                            song_section: if bar_count.is_multiple_of(16) {
+                                crate::audio_dsp::SongSection::Drop
+                            } else {
+                                crate::audio_dsp::SongSection::Chorus
+                            },
+                            ..crate::audio_dsp::DspFrame::default()
+                        };
+                        let dec = crate::embedded_ai::infer_embedded_scene(
+                            &syn_dsp,
+                            spec.ai_profile,
+                            &active_shader.id,
+                            bar_count as usize,
+                            true,
+                            std::time::Instant::now(),
+                        );
+                        applied_ai_cue = Some(OfflineAiCue {
+                            mood_id: format!("{:?}", dec.mood).to_lowercase(),
+                            shader_id: dec.shader_id,
+                            palette_id: dec.palette_id,
+                            post_fx_mode: dec.post_fx_mode,
+                            is_drop: bar_count.is_multiple_of(16),
+                        });
+                    } else if playlist.len() > 1 {
+                        trigger_shader_switch = true;
+                    }
                 }
                 if spec.overlay_auto_cycle && bar_count.is_multiple_of(ov_cycle_bars) {
                     cur_ov_style = (cur_ov_style + 1) % 5;
@@ -3132,7 +3192,8 @@ where
             }
         }
         prev_beat_phase = beat_phase;
-        if spec.auto_cycle
+        if applied_ai_cue.is_none()
+            && spec.auto_cycle
             && playlist.len() > 1
             && drop_imp > 0.72
             && (wall_t - last_switch_wall_t) >= hold_secs.max(2.6)
@@ -3141,9 +3202,58 @@ where
         }
 
         let mut need_snapshot_b = false;
-        if trigger_shader_switch {
+        if let Some(cue) = applied_ai_cue {
+            // Apply Embedded Neural Local AI Director decision (Mood + Shader + Palette + Post-FX + Transition + Hype!)
+            let picked = spec
+                .all_enabled_shaders
+                .iter()
+                .find(|s| s.id == cue.shader_id && !recent_shader_ids.contains(&s.id))
+                .or_else(|| {
+                    spec.all_enabled_shaders
+                        .iter()
+                        .find(|s| s.mood == cue.mood_id && !recent_shader_ids.contains(&s.id))
+                })
+                .or_else(|| spec.all_enabled_shaders.iter().find(|s| s.mood == cue.mood_id))
+                .cloned();
+            if let Some(next_sh) = picked {
+                active_shader = next_sh;
+                active_pipe = state.get_or_compile(&device, &active_shader);
+                recent_shader_ids.push(active_shader.id.clone());
+                if recent_shader_ids.len() > 8 {
+                    recent_shader_ids.remove(0);
+                }
+                last_switch_wall_t = wall_t;
+                need_snapshot_b = true;
+                if !spec.transitions.is_empty() {
+                    let tr = spec.transitions[trans_cursor % spec.transitions.len()].clone();
+                    trans_cursor = trans_cursor.wrapping_add(1);
+                    active_trans = Some((wall_t, tr));
+                }
+            }
+            if let Some((_, pal)) = spec.palette_table.iter().find(|(id, _)| *id == cue.palette_id) {
+                cur_palette = *pal;
+            }
+            if let Some((_, pidx, pparams)) = spec
+                .post_fx_by_id
+                .iter()
+                .find(|(id, _, _)| *id == cue.post_fx_mode)
+            {
+                cur_pfx_idx = *pidx;
+                cur_pfx_params = *pparams;
+            }
+            if cue.is_drop {
+                cur_ov_style = (cur_ov_style + 1) % 5;
+                if spec.hype_enabled && !spec.hype_pool.is_empty() && (wall_t - last_hype_wall_t) >= 2.8 {
+                    let (gid, dur) = spec.hype_pool[hype_cursor % spec.hype_pool.len()];
+                    hype_cursor = hype_cursor.wrapping_add(1);
+                    active_hypes.push((gid, wall_t, dur.max(1.5)));
+                    last_hype_wall_t = wall_t;
+                }
+            }
+        } else if trigger_shader_switch {
             active_pl_idx = (active_pl_idx + 1) % playlist.len();
-            active_pipe = state.get_or_compile(&device, &playlist[active_pl_idx]);
+            active_shader = Arc::clone(&playlist[active_pl_idx]);
+            active_pipe = state.get_or_compile(&device, &active_shader);
             last_switch_wall_t = wall_t;
             need_snapshot_b = true;
             if !spec.transitions.is_empty() {
@@ -3229,7 +3339,6 @@ where
         };
         audio_time += dt * base_spd * react;
 
-        let active_sh = &playlist[active_pl_idx];
         let ua = GpuUniforms {
             time_res: [audio_time, frame_bpm, fw, fh],
             audio0: [beat_phase, bass_env.clamp(0.0, 1.6), mid_env, high_env],
@@ -3240,9 +3349,9 @@ where
                 0.0,
                 kick_env,
             ],
-            palette: spec.palette,
-            params0: active_sh.params0,
-            params1: active_sh.params1,
+            palette: cur_palette,
+            params0: active_shader.params0,
+            params1: active_shader.params1,
         };
         let drop_flash = if drop_imp > 0.65 { (drop_imp - 0.65) * 1.1 } else { 0.0 };
         let post_u = PostCompositeUniforms {
@@ -3258,8 +3367,8 @@ where
             color_flags: [spec.hue_rad, 0.0, spec.stage_atmo_strength, drop_flash],
             trans_params,
             pfx_params: cur_pfx_params,
-            accent_col: spec.palette[2],
-            accent2_col: spec.palette[1],
+            accent_col: cur_palette[2],
+            accent2_col: cur_palette[1],
             video_params: [0.0; 4],
             hype_slot,
             hype_extra,
