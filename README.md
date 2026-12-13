@@ -1,37 +1,37 @@
-# KAGURA VJ v3.3.1 — 100% Pure Rust GPU Visual Performance Engine
+# KAGURA VJ v3.4.3 — 100% Pure Rust GPU Visual Performance Engine
 
-**Created by Trần Bình** · *Zero WebView2 · Zero Browser Overhead · 60 FPS Native `wgpu` (DX12 / Metal / Vulkan)*
+**Created by Trần Bình** · *Zero WebView2 · Zero Browser Overhead · Uncapped Max FPS Native `wgpu` (DX12 / Metal / Vulkan)*
 
-![KAGURA VJ v3.3.1 Control Deck](docs/images/kagura-v3-control-scenes.png)
+![KAGURA VJ v3.4.3 Control Deck](docs/images/kagura-v3-control-scenes.png)
 
-> **KAGURA VJ v3.3.1** là phần mềm trình diễn thị giác sân khấu (DJ / VJ Live Visual Engine) viết **100% bằng Rust thuần (`eframe` + `wgpu` + `cpal` + `rustfft` + `symphonia`)**, loại bỏ hoàn toàn WebView2 / Electron / Node.js để đạt tốc độ phản hồi tức thì, chạy mượt 60 FPS Zero-Stutter trên **Windows · macOS Universal (Apple Silicon + Intel) · Linux (Wayland/X11)**.
+> **KAGURA VJ v3.4.3** là phần mềm trình diễn thị giác sân khấu (DJ / VJ Live Visual Engine) viết **100% bằng Rust thuần (`eframe` + `wgpu` + `cpal` + `rustfft` + `symphonia`)**, loại bỏ hoàn toàn WebView2 / Electron / Node.js để đạt FPS cực cao (Uncapped Max FPS trên GPU rời, 60 FPS mượt mà trên iGPU) trên **Windows · macOS Universal (Apple Silicon + Intel) · Linux (Wayland/X11)**.
 
 ---
 
-## Điểm nổi bật mới trong v3.3.x (Pure Native Rust)
+## Điểm nổi bật mới trong v3.4.3
 
-- **Xuất Video Ngoài lên tới 2K & 4K UHD (60 FPS + Âm thanh)**: Vòng đệm GPU 3-slot bất đồng bộ (`0 ms` chặn luồng render), hỗ trợ `MP4 (H.264)`, `WebM (VP9)`, `MOV` từ `720p` → `4K UHD`, tự thu & ghép âm thanh `WAV → AAC/Opus 192k`, lưu tự động vào `exports/` (Windows), `~/Movies/KaguraVJ` (macOS), `~/Videos/KaguraVJ` (Linux) và mở thẳng tệp trong Explorer / Finder / FileManager1.
-- **Bộ lọc Hiệu ứng Visual (`Lọc FX`)**: Công tắc tổng theo từng lớp Visual + bật/tắt chi tiết toàn bộ **660 hiệu ứng** (268 cảnh nền, 103 chuyển cảnh, 109 Post-FX, 106 Chữ/Logo FX, 54 Drop FX, 20 Hype Pads) — áp dụng đồng bộ cho cả Auto-Cycle & AI Director.
-- **Khử khựng 60 FPS toàn diện & Phím tắt F11 100%**: Lượng tử hóa Font + Single-Mesh GPU Typography, bộ định thời `1 ms`, phím tắt chuyển cảnh tức thì (`→`/`N`, `←`/`Shift+N`, `↑`/`↓`, `Enter` Drop, `1–6`/`M` Mood, `Q–;` 20 Pad Hype) hoạt động đầy đủ trong toàn màn hình (`F11` / macOS `Cmd+Ctrl+F`), hỗ trợ thiết bị âm thanh 32-bit `I32`/`F64` (Pioneer, Focusrite, PipeWire/ALSA) và **Tự kiểm tra cập nhật GitHub Releases + Bảng Có gì mới**.
+- **Xuất Video Trực Tiếp Offline 60 FPS (GPU NV12 + Tăng tốc phần cứng)**:
+  - Nhập trực tiếp thời lượng (**Phút / Giây**, VD: `10p`, `30p`) để render thẳng trên luồng GPU nền (**0 rớt khung, 60.000 FPS tuyệt đối**, bật **Siêu tốc Loop BPM** giúp xuất video 10 phút chỉ trong ~20 giây).
+  - Tự động nhận diện bộ mã hóa phần cứng tốt nhất (**Intel QuickSync QSV · NVIDIA NVENC · AMD AMF · Windows MediaFoundation · Apple VideoToolbox**), đóng gói **BT.709 NV12 ngay trên GPU** (giảm 62.5% băng thông DMA/Pipe, 0% CPU swscale), đồng bộ **HDR 16-bit / sRGB**, đường bao mượt **Trapcode Sound Keys**, tốc độ **AE Timewarp** và tự động hiện/ẩn Chữ & Logo theo đúng nút `Chữ/Logo [Space]` của phần mềm.
+- **Lấy Nhạc Từ Video & Nền Tảng Khác (Đập đúng nhịp đến hết bài nhạc)**:
+  - Hỗ trợ chọn tệp nhạc (`MP3/WAV/FLAC/OGG/M4A/AAC`), tách âm thanh trực tiếp từ tệp **Video** (`MP4/MOV/MKV/WebM/AVI/FLV`), hoặc dán **Link** từ **YouTube, SoundCloud, TikTok, Facebook, Bandcamp, Mixcloud...** (tự động tải `yt-dlp` ở lần đầu sử dụng).
+  - Tự động phân tích trước phổ 64 băng After Effects & nhịp trống Kick/Drop, khóa thời lượng xuất trọn vẹn **đến hết bài nhạc** và ghép thẳng nhạc gốc (**AAC 256k / Opus 192k**).
+- **Tích hợp sẵn FFmpeg 100% Offline cho mọi người dùng**:
+  - Bộ cài Windows đóng gói sẵn `ffmpeg.exe` chạy ngay sau khi cài (không cần cấu hình thủ công). Bản Portable tích hợp nút **Tự cài FFmpeg (1 chạm)**.
+- **Uncapped Max FPS & Khử khựng toàn diện**:
+  - Mở khóa FPS tối đa cho màn hình tần số quét cao & GPU rời, tối ưu **Vulkan/DX12 PSO Prewarmer** không gây khựng driver khi chạy live bình thường, kèm bộ lọc **Lọc FX** cho 660 hiệu ứng và phím tắt `F11` đầy đủ 100%.
 - **Lõi Đồ Hoạ GPU `wgpu` Dual-FBO `Rgba16Float` HDR**:
-  - **268 Shader GPU Độc Bản** (`238` cảnh gốc + `30` World-Tour DJ Master Shaders — đã loại bỏ 100% bản sao trùng lặp GLSL và khử triệt để lỗi đường kẻ nhiễu FMA trên DX12 bằng băm số nguyên 32-bit PCG).
-  - **13 Cảnh Nhân Vật Anime Key-Art** (dựng hình khối đặc ruột giải phẫu `sdUnevenCapsule` + `smin`, ánh sáng rim-light sắc nét).
-  - **103 Kiểu Chuyển Cảnh GPU**, **109 Chế Độ Hậu Kỳ Post-FX**, **54 Kiểu Bùng Nổ Drop Impact**.
-- **Lớp Phủ Chữ & Logo Thuần Khiết 100%**:
-  - **106 Hiệu Ứng Typography & Logo** thuần túy (không khung tối, không hộp nền mờ che cảnh), hỗ trợ SVG/PNG + Logo Torii mẫu, viền `#040610` chống chìm chữ và lưu thương hiệu thủ công (`Lưu Chữ & Logo`).
-  - **20 Nút Hype Sân Khấu** (`4×5` bàn phím nóng `Q–T · Y–P · A–G · H–;`).
-- **Âm Học After Effects 64 Dải & Bắt Nhịp Chính Xác**:
-  - **4 Nguồn Âm Thanh**: System Loopback (**WASAPI** trên Windows · **CoreAudio / BlackHole** trên macOS · **PipeWire / PulseAudio / ALSA** trên Linux), Micro / Line-in, Bộ phát Demo 128 BPM nội bộ và **Trình phát Mixset MP3/WAV/FLAC/OGG/AAC** tích hợp sẵn.
-  - Phổ 64 dải Logarit (`20 Hz – 16 kHz`) + `Peak-Hold`, lọc sạch dải `Sub + Kick + Bass` (`20–215 Hz`, `0.0000` rò rỉ vocal/snare) và tự đồng bộ `128 BPM` ngay cả trên tiếng trống 808 đảo phách.
-- **Đạo Diễn AI & Chống Lặp / Chống Giật Hình**:
-  - **3 Backend AI**: Mạng nơ-ron nhúng **Embedded Neural MLP** (`0 MB` VRAM, `< 0.1 ms`, chạy 100% Offline), **Acoustic 10Hz Director**, và **Local Ollama LLM** (`127.0.0.1:11434`).
-  - **`NonRepeatDeck` + `VisualHoldGuard`**: Đảm bảo chuyển cảnh & hiệu ứng chữ không lặp lại liên tiếp; có thanh trượt **Giữ cảnh tối thiểu (`1.0s – 15.0s`, mặc định `4.0s`)** và bộ khoá chống nhảy liên hoàn dưới 1 giây (`0.68s`).
-- **Giao Diện Apple Pro-App Studio Graphite 5 Tab Zero-Scroll**:
-  - Bố cục cố định 2 cột gọn gàng (`Cảnh nền & Màu` · `Chữ & Logo` · `Sân khấu & Hype` · `AI & Nhịp độ` · `Âm thanh & Hệ thống`), song ngữ `VI / EN`, hỗ trợ cửa sổ sân khấu thứ hai (`F11` toàn màn hình).
+  - **268 Shader GPU Độc Bản**, **103 Kiểu Chuyển Cảnh GPU**, **109 Chế Độ Post-FX**, **54 Kiểu Drop Impact**, **106 Hiệu Ứng Chữ & Logo thuần khiết** (hỗ trợ SVG/PNG + Logo Torii mẫu) và **20 Nút Hype Sân Khấu**.
+- **Âm Học After Effects 64 Dải & 3 Backend AI**:
+  - 4 nguồn âm thanh (**WASAPI / CoreAudio / PipeWire Loopback**, Micro/Line-in, Demo 128 BPM, Mixset MP3/WAV/FLAC/Video) cùng 3 Backend AI (**Embedded Neural MLP 0 MB VRAM Offline**, **Acoustic 10Hz Director**, **Local Ollama LLM**).
 
 ---
 
-## Ảnh Thực Tế v3.3.1
+## Ảnh Thực Tế v3.4.3
+
+| Bảng Cập Nhật v3.4.3 (Studio Modal) | Tab Chữ & Logo (339 FPS Uncapped) |
+| :---: | :---: |
+| ![KAGURA VJ v3.4.3 What's New](docs/images/kagura-v34-whats-new.png) | ![KAGURA VJ v3.4.3 Overlay Tab](docs/images/kagura-v34-overlay-tab.png) |
 
 | Sân khấu Pure Typography (`F11`) | Cảnh Nhân Vật Anime Zen | Cảnh Nhân Vật Anime Dark |
 | :---: | :---: | :---: |
@@ -39,17 +39,17 @@
 
 ---
 
-## Tải & Cài Đặt (v3.3.1)
+## Tải & Cài Đặt (v3.4.3)
 
-Tải trực tiếp tại trang **[GitHub Releases v3.3.1](https://github.com/tranbinhdes/kagura-vj/releases/tag/v3.3.1)**:
+Tải trực tiếp tại trang **[GitHub Releases v3.4.3](https://github.com/tranbinhdes/kagura-vj/releases/tag/v3.4.3)**:
 
 | Hệ điều hành | Gói cài đặt | Mô tả |
 | :--- | :--- | :--- |
-| **Windows 10/11 (x64)** | `KAGURA-VJ-Native-v3.3.1-Portable.exe` | Bản Portable chạy ngay (`~18.5 MB`, không cần cài đặt, 100% Offline) |
-| **Windows 10/11 (x64)** | `KAGURA-VJ-Native-v3.3.1-Windows-Setup.exe` | Trình cài đặt chuẩn (`~7.1 MB`) + Embedded Neural AI Offline |
-| **Windows 10/11 (x64)** | `KAGURA-VJ-Native-v3.3.1-Windows-Setup-Full-Local-AI.exe` | Trình cài đặt đầy đủ kèm Local Ollama AI (`qwen2.5:3b`) |
-| **macOS (Universal M1–M4 + Intel)** | `KAGURA-VJ-v3.3.1-macOS-Universal.tar.gz` | Native Metal + CoreAudio `.app` Bundle (có icon `.icns`, ad-hoc codesign, hỗ trợ `Cmd+Ctrl+F` & BlackHole 2ch) |
-| **Linux (x86_64 · Wayland / X11)** | `KAGURA-VJ-v3.3.1-Linux-x86_64.tar.gz` | Native Vulkan + ALSA/PipeWire/PulseAudio `.monitor` (không cần WebKitGTK, có `.desktop` + icon) |
+| **Windows 10/11 (x64)** | `KAGURA-VJ-Native-v3.4.3-Windows-Setup.exe` | **Khuyên dùng** — Trình cài đặt chuẩn (`~45.8 MB`), tích hợp sẵn **FFmpeg 100% Offline** + Embedded Neural AI |
+| **Windows 10/11 (x64)** | `KAGURA-VJ-Native-v3.4.3-Windows-Setup-Full-Local-AI.exe` | Trình cài đặt đầy đủ kèm **FFmpeg Offline** + Local Ollama AI (`qwen2.5:3b`) |
+| **Windows 10/11 (x64)** | `KAGURA-VJ-Native-v3.4.3-Portable.exe` | Bản Portable chạy ngay (`~18.8 MB`, có nút **Tự cài FFmpeg 1 chạm** bên trong) |
+| **macOS (Universal M1–M4 + Intel)** | `KAGURA-VJ-v3.4.3-macOS-Universal.tar.gz` | Native Metal + CoreAudio `.app` Bundle (có icon `.icns`, ad-hoc codesign, hỗ trợ `Cmd+Ctrl+F` & BlackHole 2ch) |
+| **Linux (x86_64 · Wayland / X11)** | `KAGURA-VJ-v3.4.3-Linux-x86_64.tar.gz` | Native Vulkan + ALSA/PipeWire/PulseAudio `.monitor` (không cần WebKitGTK, có `.desktop` + icon) |
 
 ### Cài đặt nhanh trên macOS & Linux từ mã nguồn
 
