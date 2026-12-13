@@ -2359,6 +2359,24 @@ impl KaguraNativeApp {
             }
         }
 
+        let hype_enabled = self.profile.stage.fx_filter.enable_hype_fx;
+        let mut hype_pool: Vec<(u32, f32)> = Vec::new();
+        if hype_enabled {
+            for spec in crate::hype_fx::CROWD_HYPE_SPECS {
+                let gid = spec.id.gpu_effect_id();
+                let id_key = format!("{:?}", spec.id);
+                if gid > 0 && self.profile.stage.fx_filter.is_hype_enabled(&id_key) {
+                    hype_pool.push((gid, spec.duration_secs.max(1.8)));
+                }
+            }
+        }
+        let active_hype_flags = if hype_enabled {
+            let (_, extra) = self.hype_runtime.pack_gpu_uniforms(Instant::now());
+            extra[2].round().max(0.0) as u32
+        } else {
+            0
+        };
+
         let pal = self.active_palette();
         let mut pal4 = [[0.0_f32; 4]; 5];
         for i in 0..5 {
@@ -2387,6 +2405,9 @@ impl KaguraNativeApp {
             transitions,
             post_fx_pool,
             ai_post_fx_auto: self.profile.stage.ai_post_fx && self.profile.stage.fx_filter.enable_post_fx,
+            hype_enabled,
+            hype_pool,
+            active_hype_flags,
             palette: pal4,
             bpm,
             intensity: self.profile.stage.intensity,

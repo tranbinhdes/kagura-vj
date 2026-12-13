@@ -2909,6 +2909,11 @@ pub struct OfflineRenderSceneSpec {
     pub transitions: Vec<OfflineTransitionEntry>,
     pub post_fx_pool: Vec<OfflinePostFxEntry>,
     pub ai_post_fx_auto: bool,
+    pub hype_enabled: bool,
+    /// `(gpu_effect_id, duration_secs)` of enabled pure-GPU HDR Hype shaders (respects FX Filter).
+    pub hype_pool: Vec<(u32, f32)>,
+    /// Persistent toggle Hype flags (`CinemaFreeze=1, DomainDarken=2, RaveSiren=4, Encore=8`) currently active in app.
+    pub active_hype_flags: u32,
     pub palette: [[f32; 4]; 5],
     pub bpm: f32,
     pub intensity: f32,
@@ -3056,6 +3061,9 @@ where
     let mut cur_pfx_params = spec.post_fx_params;
     let mut pfx_cursor = 0usize;
     let mut cur_ov_style = spec.overlay_fx_style % 5;
+    let mut active_hypes: Vec<(u32, f32, f32)> = Vec::with_capacity(4); // (gpu_id, started_wall_t, duration_secs)
+    let mut hype_cursor = 0usize;
+    let mut last_hype_wall_t = -10.0_f32;
 
     for frame_idx in 0..total_frames {
         if cancel.load(Ordering::Acquire) {
@@ -3149,6 +3157,56 @@ where
                 cur_pfx_idx = pf.index;
                 cur_pfx_params = pf.params;
             }
+            if spec.hype_enabled
+                && !spec.hype_pool.is_empty()
+                && energy > 0.42
+                && (wall_t - last_hype_wall_t) >= 3.2
+            {
+                let (gid, dur) = spec.hype_pool[hype_cursor % spec.hype_pool.len()];
+                hype_cursor = hype_cursor.wrapping_add(1);
+                active_hypes.push((gid, wall_t, dur.max(1.2)));
+                last_hype_wall_t = wall_t;
+            }
+        }
+
+        // Fire HDR Hype burst on musical Drops just like live stage AI Director!
+        if spec.hype_enabled
+            && !spec.hype_pool.is_empty()
+            && drop_imp > 0.68
+            && (wall_t - last_hype_wall_t) >= 3.0
+        {
+            let (gid, dur) = spec.hype_pool[hype_cursor % spec.hype_pool.len()];
+            hype_cursor = hype_cursor.wrapping_add(1);
+            active_hypes.push((gid, wall_t, dur.max(1.4)));
+            last_hype_wall_t = wall_t;
+        }
+        active_hypes.retain(|&(_, st, dur)| (wall_t - st) < dur);
+
+        let mut hype_slot = [0.0_f32; 4];
+        let mut hype_extra = [0.0_f32; 4];
+        if spec.hype_enabled {
+            let mut filled = 0usize;
+            for &(gid, st, dur) in active_hypes.iter().rev() {
+                let elapsed = (wall_t - st).max(0.0);
+                let prog = (elapsed / dur.max(0.1)).clamp(0.0, 1.0);
+                let env_in = (elapsed * 7.0).clamp(0.0, 1.0);
+                let env_out = ((1.0 - prog) * 4.5).clamp(0.0, 1.0);
+                let env = (env_in * env_out).clamp(0.0, 1.0);
+                if gid > 0 && filled < 2 {
+                    if filled == 0 {
+                        hype_slot[0] = gid as f32;
+                        hype_slot[1] = prog;
+                        hype_extra[0] = env;
+                        hype_extra[3] = elapsed;
+                    } else {
+                        hype_slot[2] = gid as f32;
+                        hype_slot[3] = prog;
+                        hype_extra[1] = env;
+                    }
+                    filled += 1;
+                }
+            }
+            hype_extra[2] = spec.active_hype_flags as f32;
         }
 
         let (trans_algo, trans_t, trans_params) = if let Some((st_t, tr)) = &active_trans {
@@ -3203,8 +3261,8 @@ where
             accent_col: spec.palette[2],
             accent2_col: spec.palette[1],
             video_params: [0.0; 4],
-            hype_slot: [0.0; 4],
-            hype_extra: [0.0; 4],
+            hype_slot,
+            hype_extra,
         };
 
         let text_punch = if spec.overlay_audio_reactive {
